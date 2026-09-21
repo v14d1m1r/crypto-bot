@@ -6,6 +6,8 @@ mod config;
 mod database;
 #[cfg(test)]
 mod deployment_tests;
+mod indicators;
+mod risk;
 mod shutdown;
 mod strategy;
 mod testnet;
@@ -16,7 +18,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use config::{Config, ExecutionMode};
 use database::Database;
-use strategy::EmaCrossover;
+use strategy::StrategyEngine;
 use tracing::{error, info, warn};
 use trader::{PaperTrader, TraderState};
 
@@ -36,6 +38,28 @@ async fn main() -> Result<()> {
     match command.as_str() {
         "bot" => run_bot(config).await,
         "backtest" => run_backtest(config).await,
+        "backtest-compare" => {
+            let mut config = config;
+            config.strategy = strategy::Variant::D;
+            let candles = binance::fetch_candles(&config, config.backtest_limit).await?;
+            let mut reports = Vec::new();
+            let common_warmup = config.warmup();
+            for variant in [
+                strategy::Variant::A,
+                strategy::Variant::B,
+                strategy::Variant::C,
+                strategy::Variant::D,
+            ] {
+                config.strategy = variant;
+                reports.push(backtest::run_after_warmup(
+                    &config,
+                    &candles,
+                    common_warmup,
+                )?);
+            }
+            println!("{}", serde_json::to_string_pretty(&reports)?);
+            Ok(())
+        }
         "serve" => run_api(config).await,
         "testnet-check" => testnet::TestnetTrader::validate(&config).await,
         "testnet-buy" => testnet::TestnetTrader::manual(&config, strategy::Signal::Buy).await,
@@ -47,7 +71,7 @@ async fn main() -> Result<()> {
         }
         _ => {
             anyhow::bail!(
-                "unknown command '{command}'; use bot, backtest, serve, testnet-check, testnet-buy, testnet-sell, or telegram-check"
+                "unknown command '{command}'; use bot, backtest, backtest-compare, serve, testnet-check, testnet-buy, testnet-sell, or telegram-check"
             )
         }
     }
@@ -66,10 +90,13 @@ async fn run_paper_bot(config: Config) -> Result<()> {
         starting_cash = config.starting_cash, "starting Binance paper-trading bot");
 
     let database = Database::connect(&config.database_url).await?;
-    let history = binance::fetch_candles(&config, config.slow_ema + 2).await?;
-    let mut strategy = EmaCrossover::new(config.fast_ema, config.slow_ema)?;
-    strategy.seed(history.iter().map(|candle| candle.close).collect());
+    let history = binance::fetch_candles(&config, config.warmup() + 2).await?;
+    let mut strategy = StrategyEngine::new(&config)?;
+    strategy.seed(&history);
     let saved_state = database.load_trader_state().await?.unwrap_or(TraderState {
+        entry_fee: None,
+        stop: None,
+        target: None,
         cash: config.starting_cash,
         position_quantity: None,
         entry_price: None,
@@ -161,9 +188,9 @@ async fn run_testnet_bot(config: Config) -> Result<()> {
         max_consecutive_losses = config.max_consecutive_losses,
         "starting Binance Spot Testnet bot");
     let database = Database::connect(&config.database_url).await?;
-    let history = binance::fetch_candles(&config, config.slow_ema + 2).await?;
-    let mut strategy = EmaCrossover::new(config.fast_ema, config.slow_ema)?;
-    strategy.seed(history.iter().map(|candle| candle.close).collect());
+    let history = binance::fetch_candles(&config, config.warmup() + 2).await?;
+    let mut strategy = StrategyEngine::new(&config)?;
+    strategy.seed(&history);
     let mut trader = testnet::TestnetTrader::initialize(&config, &database).await?;
     trader
         .send_alert(&format!(

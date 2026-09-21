@@ -3,14 +3,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 type BotStatus = { cash:number; equity:number; position_quantity:number|null; entry_price:number|null; last_price:number; updated_at:number };
-type Config = { symbol:string; interval:string; fast_ema:number; slow_ema:number; starting_cash:number; mode:string; position_fraction?:number; max_order_quote?:number };
+type Config = { symbol:string; interval:string; fast_ema:number; slow_ema:number; starting_cash:number; mode:string; strategy?:string; risk_per_trade?:number; position_fraction?:number; max_order_quote?:number };
 type StatusResponse = { bot:BotStatus|null; config:Config; budget?:{ initial_equity:number; started_at:number }|null };
 type Trade = { id:number; timestamp:number; side:string; price:number; quantity:number; fee:number; realized_pnl:number; reason:string };
 type Equity = { timestamp:number; equity:number };
 type Candle = { close_time:number; close:number };
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://127.0.0.1:3001';
-const fallbackConfig: Config = { symbol:'BTCUSDT', interval:'1m', fast_ema:20, slow_ema:50, starting_cash:10000, mode:'paper' };
+const fallbackConfig: Config = { symbol:'BTCUSDT', interval:'5m', fast_ema:20, slow_ema:50, starting_cash:10000, mode:'paper', strategy:'D', risk_per_trade:0.01 };
 const money = (value = 0) => new Intl.NumberFormat('en-US', { style:'currency', currency:'USD', maximumFractionDigits:2 }).format(value);
 
 function LineChart({ values, color, label }:{ values:number[]; color:string; label:string }) {
@@ -44,7 +44,7 @@ export default function Home() {
   const refresh=useCallback(async()=>{try{
     const responses=await Promise.all(['status','trades','equity','candles'].map(path=>fetch(`${API}/api/${path}`)));
     if(!responses.every(response=>response.ok))throw new Error('API unavailable');
-    const [nextStatus,nextTrades,nextEquity,nextCandles]=await Promise.all(responses.map(response=>response.json()));
+    const [nextStatus,nextTrades,nextEquity,nextCandles]=await Promise.all(responses.map(response=>response.json())) as [StatusResponse, Trade[], Equity[], Candle[]];
     setStatus(nextStatus);setTrades(nextTrades);setEquity(nextEquity);setCandles(nextCandles);setOnline(true);
   }catch{setOnline(false)}},[]);
   useEffect(()=>{const initial=window.setTimeout(refresh,0);const timer=window.setInterval(refresh,5000);return()=>{window.clearTimeout(initial);window.clearInterval(timer)}},[refresh]);
@@ -54,12 +54,12 @@ export default function Home() {
 
   return <main className="shell">
     <header className="topbar"><div className="brand"><span className="brand-mark">C</span><div><strong>CRUX</strong><small>MARKET SYSTEMS</small></div></div><div className="market"><span>{status.config.symbol.replace('USDT','')}</span><i>/</i><span>USDT</span><em>{status.config.interval}</em></div><div className={`connection ${online?'online':''}`}><span/>{online?'SYSTEM LIVE':'API OFFLINE'}</div></header>
-    <section className="hero"><div><p className="eyebrow">{status.config.mode==='testnet'?'BINANCE TESTNET PORTFOLIO':'AUTONOMOUS PAPER PORTFOLIO'}</p><h1>Signal, execution,<br/><span>without the noise.</span></h1></div><div className="strategy-badge"><small>ACTIVE MODEL</small><strong>EMA {status.config.fast_ema} <i>×</i> EMA {status.config.slow_ema}</strong><p>Long-only crossover · risk managed</p></div></section>
+    <section className="hero"><div><p className="eyebrow">{status.config.mode==='testnet'?'BINANCE TESTNET PORTFOLIO':'AUTONOMOUS PAPER PORTFOLIO'}</p><h1>Signal, execution,<br/><span>without the noise.</span></h1></div><div className="strategy-badge"><small>ACTIVE MODEL</small><strong>EMA {status.config.fast_ema} <i>×</i> EMA {status.config.slow_ema}</strong><p>Strategy {status.config.strategy??'A'} · long-only{status.config.strategy==='D'?' · EMA200 / RSI / volume / ATR':''}</p></div></section>
     {!online&&<div className="notice"><strong>Dashboard API is offline.</strong> Start <code>cargo run -- bot</code>; this screen reconnects automatically.</div>}
     {status.budget&&<div className="notice">Initial allocation: <strong>{money(baseline)}</strong>. Equity and P&amp;L track this bot&apos;s budget since {new Date(status.budget.started_at).toLocaleString()}; other Testnet funds are excluded. Per-order cap: {money(status.config.max_order_quote??25)}.</div>}
     <section className="metrics">
       <article><label>{status.budget?'BOT BUDGET EQUITY':'NET EQUITY'}</label><strong>{money(bot?.equity??baseline)}</strong><span className={pnl>=0?'positive':'negative'}>{pnl>=0?'↑':'↓'} {pnlPercent.toFixed(2)}%</span></article>
-      <article><label>{status.budget?'BOT CASH':'AVAILABLE CASH'}</label><strong>{money(bot?.cash??baseline)}</strong><span>{((status.config.position_fraction??0.25)*100).toFixed(0)}% of available cash per buy</span></article>
+      <article><label>{status.budget?'BOT CASH':'AVAILABLE CASH'}</label><strong>{money(bot?.cash??baseline)}</strong><span>{status.config.strategy==='D'?`${((status.config.risk_per_trade??0.01)*100).toFixed(1)}% planned risk per trade`:`${((status.config.position_fraction??0.25)*100).toFixed(0)}% of available cash per buy`}</span></article>
       <article><label>LAST PRICE</label><strong>{bot?money(bot.last_price):'—'}</strong><span>Updated {lastUpdate}</span></article>
       <article><label>POSITION</label><strong>{bot?.position_quantity?bot.position_quantity.toFixed(6):'FLAT'}</strong><span>{bot?.entry_price?`Entry ${money(bot.entry_price)}`:'Waiting for signal'}</span></article>
     </section>

@@ -121,6 +121,7 @@ async fn status(State(state): State<SharedState>) -> ApiResult {
         "risk": risk,
         "budget": budget.as_ref().map(|budget| json!({"initial_equity": starting_cash, "started_at": budget.started_at})),
         "config": { "symbol": state.config.symbol, "interval": state.config.interval,
+            "strategy": state.config.strategy, "risk_per_trade": state.config.risk_per_trade,
             "fast_ema": state.config.fast_ema, "slow_ema": state.config.slow_ema,
             "starting_cash": starting_cash, "mode": environment,
             "position_fraction": state.config.position_fraction,
@@ -204,6 +205,9 @@ mod tests {
             .save_state(
                 1,
                 TraderState {
+                    entry_fee: None,
+                    stop: None,
+                    target: None,
                     cash: 10000.0,
                     position_quantity: None,
                     entry_price: None,
@@ -228,6 +232,9 @@ mod tests {
             .save_state(
                 3,
                 TraderState {
+                    entry_fee: None,
+                    stop: None,
+                    target: None,
                     cash: 100.0,
                     position_quantity: None,
                     entry_price: None,
@@ -271,6 +278,10 @@ mod tests {
                 &Candle {
                     close_time: timestamp,
                     close: 100.0,
+                    open: 100.0,
+                    high: 100.0,
+                    low: 100.0,
+                    volume: 1.0,
                 },
             )
             .await
@@ -292,6 +303,10 @@ mod tests {
                 &Candle {
                     close_time: now_ms() - 2_000,
                     close: 100.0,
+                    open: 100.0,
+                    high: 100.0,
+                    low: 100.0,
+                    volume: 1.0,
                 },
             )
             .await

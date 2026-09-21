@@ -22,6 +22,8 @@ pub struct Config {
     pub mode: ExecutionMode,
     pub symbol: String,
     pub interval: String,
+    pub strategy: crate::strategy::Variant,
+    pub risk_per_trade: f64,
     pub fast_ema: usize,
     pub slow_ema: usize,
     pub starting_cash: f64,
@@ -71,7 +73,7 @@ impl Config {
                 "sqlite://crypto_bot_testnet.db?mode=rwc",
             ),
         };
-        let interval = env::var("BOT_INTERVAL").unwrap_or_else(|_| "1m".into());
+        let interval = env::var("BOT_INTERVAL").unwrap_or_else(|_| "5m".into());
         let default_stale_data_seconds = interval_seconds(&interval)? * 3 + 30;
         let config = Self {
             mode,
@@ -79,6 +81,10 @@ impl Config {
                 .unwrap_or_else(|_| "BTCUSDT".into())
                 .to_uppercase(),
             interval,
+            strategy: env::var("BOT_STRATEGY")
+                .unwrap_or_else(|_| "D".into())
+                .parse()?,
+            risk_per_trade: env_value("BOT_RISK_PER_TRADE", 0.01)?,
             fast_ema: env_value("BOT_FAST_EMA", 20)?,
             slow_ema: env_value("BOT_SLOW_EMA", 50)?,
             starting_cash: env_value("BOT_STARTING_CASH", 10_000.0)?,
@@ -153,12 +159,13 @@ impl Config {
         {
             bail!("BOT_TESTNET_BUDGET must be finite and positive");
         }
+        validate_fraction("BOT_RISK_PER_TRADE", self.risk_per_trade, false)?;
         validate_fraction("BOT_POSITION_FRACTION", self.position_fraction, false)?;
         validate_fraction("BOT_FEE_RATE", self.fee_rate, true)?;
         validate_fraction("BOT_STOP_LOSS", self.stop_loss, false)?;
         validate_fraction("BOT_TAKE_PROFIT", self.take_profit, false)?;
-        if !(self.slow_ema + 2..=1_000).contains(&self.backtest_limit) {
-            bail!("BOT_BACKTEST_LIMIT must be larger than the slow EMA and at most 1000");
+        if !(self.warmup() + 2..=1_000).contains(&self.backtest_limit) {
+            bail!("BOT_BACKTEST_LIMIT must be larger than the indicator warmup and at most 1000");
         }
         if !self.max_order_quote.is_finite() || self.max_order_quote <= 0.0 {
             bail!("BOT_MAX_ORDER_QUOTE must be positive");
@@ -225,6 +232,8 @@ impl Config {
             mode: ExecutionMode::Paper,
             symbol: "BTCUSDT".into(),
             interval: "1m".into(),
+            strategy: crate::strategy::Variant::A,
+            risk_per_trade: 0.01,
             fast_ema: 20,
             slow_ema: 50,
             starting_cash: 10_000.0,
@@ -250,6 +259,14 @@ impl Config {
             telegram_api_base: "https://api.telegram.org".into(),
             stale_data_seconds: 210,
             cors_origin: "http://localhost:3000".into(),
+        }
+    }
+
+    pub fn warmup(&self) -> usize {
+        if self.strategy == crate::strategy::Variant::A {
+            self.slow_ema
+        } else {
+            self.slow_ema.max(200)
         }
     }
 

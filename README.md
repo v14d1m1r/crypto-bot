@@ -1,23 +1,23 @@
 # Rust Binance EMA paper-trading system
 
-A local BTC/USDT trading workspace with Binance candle data, an EMA 20/50 strategy, paper execution, Binance Spot Testnet execution, SQLite persistence, a historical backtester, a Rust JSON API, and a React dashboard. Production Binance trading is not implemented.
+A local BTC/USDT trading workspace with Binance candle data, a configurable EMA trend strategy, paper execution, Binance Spot Testnet execution, SQLite persistence, a historical backtester, a Rust JSON API, and a React dashboard. Production Binance trading is not implemented.
 
 ## Architecture
 
 ```text
 Binance REST + WebSocket
         ↓
-closed 1m/5m candles
+closed OHLCV candles (default 5m)
         ↓
-shared EMA 20/50 engine
+Indicators → Strategy trait → EmaTrendStrategy
         ↓
-paper trader + risk controls
+RiskManager → paper / Testnet execution
         ↓
 SQLite ← Rust API ← React dashboard
         ↘ backtester
 ```
 
-Paper trading, Testnet execution, and backtesting share the same EMA strategy. Trades close on an EMA bearish crossover, 2% stop loss, or 4% take profit. Paper mode includes a configurable simulated fee; Testnet mode recovers exact per-fill prices, quantities, and native commission assets from Binance account trade history.
+Paper trading, Testnet execution, and backtesting share the same strategy. The default is Strategy D: EMA20/50 crossover, close above/below EMA200, RSI14 above/below 50, and volume greater than the mean of the previous 20 candles. Spot execution opens longs and closes them on a confirmed bearish signal; it does not open shorts. Stops are 2×ATR14 and targets 3×ATR14, fixed at entry, with a default risk budget of 1%. Paper mode includes a configurable simulated fee; Testnet mode recovers exact per-fill prices, quantities, and native commission assets from Binance account trade history.
 
 ## Run locally
 
@@ -52,7 +52,28 @@ Run the strategy against the latest Binance candles:
 cargo run -- backtest
 ```
 
-The command prints JSON containing return, ending equity, maximum drawdown, trade count, and win rate. Binance's single kline request is limited to 1,000 candles, so `BOT_BACKTEST_LIMIT` must be at most 1,000.
+Compare the incremental variants on the same candles and a common 200-candle warmup (or the slow EMA period, if larger):
+
+```sh
+BOT_INTERVAL=15m BOT_BACKTEST_LIMIT=1000 cargo run -- backtest-compare
+```
+
+| Variant | Entry filters | Sizing / exits |
+| --- | --- | --- |
+| A | EMA20/50 crossover | Legacy fraction / percentage stops |
+| B | A + EMA200 trend | Legacy fraction / percentage stops |
+| C | B + RSI14 momentum | Legacy fraction / percentage stops |
+| D (default) | C + previous-20-bar volume mean | Risk budget / 2×ATR stop, 3×ATR target |
+
+The command prints JSON containing return, ending equity, maximum drawdown, fill count (`trades`), completed round trips (`closed_positions`), win rate, profit factor, average win/loss, and annualized Sharpe (zero risk-free rate). Profit factor is `null` when there are no losses; Sharpe is `null` when return variance is zero. Average loss is negative. Drawdown and Sharpe use candle-close marked equity; open positions remain marked at the end and are excluded from closed-trade statistics.
+
+Signals use closed candles only, after indicator warmup, and duplicate/out-of-order stream candles are ignored. EMAs are seeded with the first close; RSI/ATR use Wilder smoothing seeded by the first 14 changes/true ranges. Backtests execute signals at the **next candle open** with no future-bar inputs. Stops/targets inspect OHLC: gaps fill at the open, otherwise at the touched level; if both levels are touched, the stop wins. Fees include both sides. Slippage, spread and intrabar paths are not modeled. Paper streaming enters at the confirmed close and evaluates protection on subsequent closed OHLC bars; Testnet uses exchange-hosted OCO protection.
+
+D sizes by risk divided by stop distance plus estimated round-trip fees, capped at available cash (no leverage). Testnet also applies `BOT_MAX_ORDER_QUOTE`, exchange filters, and existing circuit breakers. Its ATR distances are converted to entry-relative percentages at the signal price and anchored to the actual fill price, then rounded to exchange ticks. Gaps, slippage, actual commissions and rounding can make realized loss exceed the requested risk. Paper stop/target levels and entry fees persist across restart; Testnet protection parameters persist before order submission and are reused during OCO recovery. Older paper positions without saved ATR levels retain the legacy percentage stops.
+
+D deliberately bundles volume, ATR exits and risk sizing; A–D comparisons do not isolate those three effects from one another. Scoring and RSI 30–70 bounds are not enabled. These are testable rules, not evidence of improved returns.
+
+ Binance's single kline request is limited to 1,000 candles, so `BOT_BACKTEST_LIMIT` must be at most 1,000.
 
 ## Automated fault/recovery harness
 
@@ -73,7 +94,8 @@ $env:BOT_SYMBOL = "BTCUSDT"
 $env:BOT_INTERVAL = "5m"
 $env:BOT_FAST_EMA = "20"
 $env:BOT_SLOW_EMA = "50"
-$env:BOT_POSITION_FRACTION = "0.25"
+$env:BOT_STRATEGY = "D"
+$env:BOT_RISK_PER_TRADE = "0.01"
 $env:BOT_BACKTEST_LIMIT = "1000"
 cargo run -- bot
 ```
@@ -141,7 +163,7 @@ Set `BOT_TESTNET_BUDGET=100` to allocate 100 USDT to this bot independently of t
 
 At first activation, the bot deducts the current value of its tracked BTC (including dust) from the allocation, so initial cash plus that position equals 100 USDT. Unrelated wallet BTC is excluded. Activation fails if the tracked position exceeds the allocation or available exchange cash cannot fund the remainder. Use one database per symbol and run only one bot process against it.
 
-The initial allocation and exact decimal cash flows persist in SQLite. Bot buys debit the budget, sells credit it, and quote/base commissions are included. Third-asset fees (for example BNB) are stored in the fill ledger but are not converted to USDT, as with the existing trade summaries. Each buy uses the smaller of budget cash and exchange free cash, multiplied by `BOT_POSITION_FRACTION`, capped by `BOT_MAX_ORDER_QUOTE`, with cash headroom for `BOT_FEE_RATE`. Orders below the minimum notional are skipped. The budget may grow or shrink with trading results; it is not a fixed equity ceiling.
+The initial allocation and exact decimal cash flows persist in SQLite. Bot buys debit the budget, sells credit it, and quote/base commissions are included. Third-asset fees (for example BNB) are stored in the fill ledger but are not converted to USDT, as with the existing trade summaries. Each buy uses the smaller of budget cash and exchange free cash. Strategy D uses stop-distance risk sizing; A/B/C multiply that cash by `BOT_POSITION_FRACTION`. All variants are capped by `BOT_MAX_ORDER_QUOTE`, with cash headroom for `BOT_FEE_RATE`. Orders below the minimum notional are skipped. The budget may grow or shrink with trading results; it is not a fixed equity ceiling.
 
 Restarts never refill the allocation. Once initialized, keep the same `BOT_TESTNET_BUDGET` value: changing or removing it fails startup instead of silently resetting losses. Existing daily risk halts remain active. Old trades and equity history are retained, while the dashboard equity chart and headline P&L start at budget activation. The historical trade ledger retains its original trade cost bases.
 

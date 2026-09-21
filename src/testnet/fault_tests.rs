@@ -27,6 +27,7 @@ struct MockExchange {
     oco_calls: AtomicUsize,
     market_calls: AtomicUsize,
     requested_quotes: Mutex<Vec<String>>,
+    requested_protection: Mutex<Vec<HashMap<String, String>>>,
 }
 
 impl MockExchange {
@@ -40,6 +41,7 @@ impl MockExchange {
             oco_calls: AtomicUsize::new(0),
             market_calls: AtomicUsize::new(0),
             requested_quotes: Mutex::new(Vec::new()),
+            requested_protection: Mutex::new(Vec::new()),
         }
     }
 }
@@ -100,7 +102,11 @@ async fn average_price() -> Json<Value> {
     Json(json!({"price": "100"}))
 }
 
-async fn place_oco(State(state): State<Arc<MockExchange>>) -> Json<Value> {
+async fn place_oco(
+    State(state): State<Arc<MockExchange>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    state.requested_protection.lock().unwrap().push(query);
     state.oco_calls.fetch_add(1, Ordering::SeqCst);
     state.protection_installed.store(true, Ordering::SeqCst);
     Json(json!({
@@ -254,6 +260,10 @@ async fn fault_harness_budget_sizes_buy_and_recovers_filled_order_once() {
             &Candle {
                 close_time: now_ms().unwrap(),
                 close: 100.0,
+                open: 100.0,
+                high: 100.0,
+                low: 100.0,
+                volume: 1.0,
             },
             Some(Signal::Buy),
         )
@@ -313,6 +323,10 @@ async fn fault_harness_depleted_budget_does_not_use_exchange_reserves() {
             &Candle {
                 close_time: now_ms().unwrap(),
                 close: 100.0,
+                open: 100.0,
+                high: 100.0,
+                low: 100.0,
+                volume: 1.0,
             },
             Some(Signal::Buy),
         )
@@ -351,6 +365,10 @@ async fn fault_harness_retains_recovered_dust_without_order_attempts() {
                 &Candle {
                     close_time: now_ms().unwrap(),
                     close: 80491.45,
+                    open: 80491.45,
+                    high: 80491.45,
+                    low: 80491.45,
+                    volume: 1.0,
                 },
                 Some(Signal::Sell),
             )
@@ -393,6 +411,10 @@ async fn fault_harness_strategy_buy_combines_dust_and_installs_protection() {
             &Candle {
                 close_time: now_ms().unwrap(),
                 close: 100.0,
+                open: 100.0,
+                high: 100.0,
+                low: 100.0,
+                volume: 1.0,
             },
             Some(Signal::Buy),
         )
@@ -696,5 +718,63 @@ async fn fault_harness_ignores_duplicate_execution_reports() {
     assert_eq!(trader.tracked_quantity, Decimal::ZERO);
     assert_eq!(database.recent_trades(10).await.unwrap().len(), 1);
     assert_eq!(database.recent_exchange_fills(10).await.unwrap().len(), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn fault_harness_v2_risk_sizing_and_persisted_oco() {
+    let state = Arc::new(MockExchange::new(
+        account_json("1", "100"),
+        vec![json!({
+            "symbol":"BTCUSDT", "orderId":99, "clientOrderId":"cruxB99", "orderListId":-1,
+            "transactTime":1201, "status":"FILLED", "side":"BUY", "executedQty":"0.25", "cummulativeQuoteQty":"25"
+        })],
+        vec![
+            json!({"id":900,"orderId":99,"price":"100","qty":"0.25","quoteQty":"25",
+        "commission":"0","commissionAsset":"USDT","time":1201,"isBuyer":true}),
+        ],
+    ));
+    let (base, server) = spawn_mock(state.clone()).await;
+    let database = Database::connect("sqlite::memory:").await.unwrap();
+    let mut config = config();
+    config.strategy = crate::strategy::Variant::D;
+    config.fee_rate = 0.0;
+    config.stop_loss = 0.04;
+    config.take_profit = 0.06;
+    config.max_order_quote = 100.0;
+    config.position_fraction = 0.9;
+    let mut first = trader(base.clone(), Decimal::ZERO, None);
+    first
+        .on_candle(
+            &config,
+            &database,
+            &Candle {
+                close_time: now_ms().unwrap(),
+                close: 100.0,
+                open: 100.0,
+                high: 100.0,
+                low: 100.0,
+                volume: 10.0,
+            },
+            Some(Signal::Buy),
+        )
+        .await
+        .unwrap();
+    assert_eq!(*state.requested_quotes.lock().unwrap(), vec!["25"]);
+    assert_eq!(
+        database.protection_risk(&config.symbol).await.unwrap(),
+        Some((0.04, 0.06))
+    );
+    config.stop_loss = 0.02;
+    config.take_profit = 0.04;
+    state.protection_installed.store(false, Ordering::SeqCst);
+    let mut restarted = trader(base, Decimal::ZERO, None);
+    restarted.reconcile(&config, &database).await.unwrap();
+    let requests = state.requested_protection.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        assert_eq!(request["belowStopPrice"], "96");
+        assert_eq!(request["aboveStopPrice"], "106");
+    }
     server.abort();
 }

@@ -20,7 +20,7 @@ use crate::{
     binance::{self, Candle, StreamEnd},
     config::Config,
     database::{Database, RiskLimits, RiskStatusRow},
-    strategy::{EmaCrossover, Signal},
+    strategy::{Signal, StrategyEngine},
     trader::{Trade, TraderState},
 };
 
@@ -511,12 +511,13 @@ impl TestnetClient {
         let stop = rules.price_down(
             entry
                 * (Decimal::ONE
-                    - Decimal::from_f64_retain(stop_loss).context("invalid stop loss")?),
+                    - Decimal::from_str(&stop_loss.to_string()).context("invalid stop loss")?),
         );
         let take = rules.price_up(
             entry
                 * (Decimal::ONE
-                    + Decimal::from_f64_retain(take_profit).context("invalid take profit")?),
+                    + Decimal::from_str(&take_profit.to_string())
+                        .context("invalid take profit")?),
         );
         let stamp = self.timestamp()?;
         let list_id = format!("cruxO{stamp}");
@@ -1017,6 +1018,9 @@ impl TestnetTrader {
             .save_state(
                 timestamp,
                 TraderState {
+                    entry_fee: None,
+                    stop: None,
+                    target: None,
                     cash: decimal_f64(cash)?,
                     position_quantity: if self.tracked_quantity.is_zero() {
                         None
@@ -1259,9 +1263,30 @@ impl TestnetTrader {
         let candle = Candle {
             close_time: now_ms()?,
             close: decimal_f64(price)?,
+            open: decimal_f64(price)?,
+            high: decimal_f64(price)?,
+            low: decimal_f64(price)?,
+            volume: 0.0,
         };
+        let mut execution_config = config.clone();
+        if config.strategy == crate::strategy::Variant::D && side == Signal::Buy {
+            let history = binance::fetch_candles(config, config.warmup() + 2).await?;
+            let mut engine = StrategyEngine::new(config)?;
+            engine.seed(&history);
+            let plan = crate::risk::RiskManager::plan(
+                1.0,
+                1.0,
+                config.risk_per_trade,
+                candle.close,
+                engine.atr().context("ATR unavailable")?,
+                config.fee_rate,
+            )
+            .context("invalid ATR trade levels")?;
+            execution_config.stop_loss = (candle.close - plan.stop_loss) / candle.close;
+            execution_config.take_profit = (plan.take_profit - candle.close) / candle.close;
+        }
         let result = trader
-            .on_candle(config, &database, &candle, Some(side))
+            .on_candle(&execution_config, &database, &candle, Some(side))
             .await;
         trader.flush_alerts().await;
         result
@@ -1271,14 +1296,18 @@ impl TestnetTrader {
         let entry = self
             .entry_price
             .context("cannot protect a position without entry price")?;
+        let (stop_loss, take_profit) = database
+            .protection_risk(&config.symbol)
+            .await?
+            .unwrap_or((config.stop_loss, config.take_profit));
         let list = self
             .client
             .place_protection(
                 &config.symbol,
                 self.tracked_quantity,
                 entry,
-                config.stop_loss,
-                config.take_profit,
+                stop_loss,
+                take_profit,
                 &self.rules,
             )
             .await?;
@@ -1335,15 +1364,19 @@ impl TestnetTrader {
         if self.tracked_quantity > Decimal::ZERO && !dust && self.protective_list_id.is_none() {
             self.install_protection(config, database).await?;
         }
+        let (stop_loss, take_profit) = database
+            .protection_risk(&config.symbol)
+            .await?
+            .unwrap_or((config.stop_loss, config.take_profit));
         let stale_entry = config.candle_is_stale(candle.close_time, now_ms()?);
         let exit_reason = self.entry_price.and_then(|entry| {
             let change = price / entry - Decimal::ONE;
             if self.protective_list_id.is_none()
-                && change <= -Decimal::from_f64_retain(config.stop_loss)?
+                && change <= -Decimal::from_str(&stop_loss.to_string()).ok()?
             {
                 Some("stop loss")
             } else if self.protective_list_id.is_none()
-                && change >= Decimal::from_f64_retain(config.take_profit)?
+                && change >= Decimal::from_str(&take_profit.to_string()).ok()?
             {
                 Some("take profit")
             } else if signal == Some(Signal::Sell) {
@@ -1386,15 +1419,30 @@ impl TestnetTrader {
                         .max(Decimal::ZERO);
                     let fee =
                         Decimal::from_f64_retain(config.fee_rate).context("invalid fee reserve")?;
-                    let quote = self.rules.round_quote(
-                        (available * fraction)
-                            .min(cap)
-                            .min(available / (Decimal::ONE + fee)),
-                    );
+                    let allocation = if config.strategy == crate::strategy::Variant::D {
+                        crate::risk::RiskManager::quote_budget(
+                            available,
+                            config.risk_per_trade,
+                            config.stop_loss,
+                            config.fee_rate,
+                        )?
+                    } else {
+                        available * fraction
+                    };
+                    let quote = self
+                        .rules
+                        .round_quote(allocation.min(cap).min(available / (Decimal::ONE + fee)));
                     if quote < self.rules.min_notional {
                         info!(%available, %quote, "Testnet buy skipped: allocated cash is below the minimum order value");
                         None
                     } else {
+                        database
+                            .save_protection_risk(
+                                &config.symbol,
+                                config.stop_loss,
+                                config.take_profit,
+                            )
+                            .await?;
                         Some((
                             self.client
                                 .market_buy(&config.symbol, quote, &self.rules)
@@ -1545,6 +1593,9 @@ impl TestnetTrader {
             .save_state(
                 candle.close_time,
                 TraderState {
+                    entry_fee: None,
+                    stop: None,
+                    target: None,
                     cash: decimal_f64(cash)?,
                     position_quantity: if self.tracked_quantity.is_zero() {
                         None
@@ -1620,6 +1671,9 @@ impl TestnetTrader {
                 .save_state(
                     event.transaction_time,
                     TraderState {
+                        entry_fee: None,
+                        stop: None,
+                        target: None,
                         cash: decimal_f64(cash)?,
                         position_quantity: if self.tracked_quantity.is_zero() {
                             None
@@ -1655,7 +1709,7 @@ impl TestnetTrader {
 
 pub async fn run_stream(
     config: &Config,
-    strategy: &mut EmaCrossover,
+    strategy: &mut StrategyEngine,
     trader: &mut TestnetTrader,
     database: &Database,
 ) -> Result<StreamEnd> {
@@ -1703,10 +1757,19 @@ pub async fn run_stream(
             },
             message = reader.next() => match message {
                 Some(Ok(Message::Text(text))) => if let Some(candle) = binance::parse_closed_candle(&text)? {
-                    let signal = strategy.on_close(candle.close);
+                    if !strategy.accepts(&candle) { continue; }
+                    let mut signal = strategy.on_candle(&candle);
+                    let mut execution_config = config.clone();
+                    if config.strategy == crate::strategy::Variant::D {
+                        if let Some(plan) = strategy.atr().and_then(|atr| crate::risk::RiskManager::plan(
+                            1.0, 1.0, config.risk_per_trade, candle.close, atr, config.fee_rate)) {
+                            execution_config.stop_loss = (candle.close - plan.stop_loss) / candle.close;
+                            execution_config.take_profit = (plan.take_profit - candle.close) / candle.close;
+                        } else if signal == Some(Signal::Buy) { signal = None; }
+                    }
                     let (fast, slow) = strategy.averages().unwrap_or_default();
                     debug!(price = candle.close, fast_ema = fast, slow_ema = slow, ?signal, "Testnet strategy evaluated");
-                    trader.on_candle(config, database, &candle, signal).await?;
+                    trader.on_candle(&execution_config, database, &candle, signal).await?;
                 },
                 Some(Ok(Message::Ping(payload))) => writer.send(Message::Pong(payload)).await?,
                 Some(Ok(Message::Close(_))) | None => return Ok(StreamEnd::Disconnected),

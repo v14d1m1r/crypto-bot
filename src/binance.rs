@@ -6,7 +6,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, info, warn};
 
 use crate::{
-    alerts::TelegramAlerter, config::Config, database::Database, strategy::EmaCrossover,
+    alerts::TelegramAlerter, config::Config, database::Database, strategy::StrategyEngine,
     trader::PaperTrader,
 };
 
@@ -14,6 +14,10 @@ use crate::{
 pub struct Candle {
     pub close_time: i64,
     pub close: f64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub volume: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -24,6 +28,14 @@ struct KlineEvent {
 
 #[derive(Debug, Deserialize)]
 struct Kline {
+    #[serde(rename = "o")]
+    open: String,
+    #[serde(rename = "h")]
+    high: String,
+    #[serde(rename = "l")]
+    low: String,
+    #[serde(rename = "v")]
+    volume: String,
     #[serde(rename = "c")]
     close: String,
     #[serde(rename = "x")]
@@ -37,14 +49,20 @@ pub fn parse_closed_candle(text: &str) -> Result<Option<Candle>> {
     if !event.kline.closed {
         return Ok(None);
     }
-    Ok(Some(Candle {
+    let candle = Candle {
+        open: event.kline.open.parse()?,
+        high: event.kline.high.parse()?,
+        low: event.kline.low.parse()?,
+        volume: event.kline.volume.parse()?,
         close: event
             .kline
             .close
             .parse::<f64>()
             .context("invalid streamed close price")?,
         close_time: event.kline.close_time as i64,
-    }))
+    };
+    candle.validate()?;
+    Ok(Some(candle))
 }
 
 pub fn market_stream_url(config: &Config) -> String {
@@ -92,17 +110,33 @@ pub async fn fetch_candles(config: &Config, limit: usize) -> Result<Vec<Candle>>
                 .get(6)
                 .and_then(Value::as_i64)
                 .context("kline has no close time")?;
-            Ok(Candle { close_time, close })
+            let value = |index: usize| -> Result<f64> {
+                row.get(index)
+                    .and_then(Value::as_str)
+                    .context("missing OHLCV value")?
+                    .parse()
+                    .context("invalid OHLCV value")
+            };
+            let candle = Candle {
+                close_time,
+                close,
+                open: value(1)?,
+                high: value(2)?,
+                low: value(3)?,
+                volume: value(5)?,
+            };
+            candle.validate()?;
+            Ok(candle)
         })
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .filter(|candle| candle.close_time <= now)
         .collect::<Vec<_>>();
-    if candles.len() < config.slow_ema {
+    if candles.len() < config.warmup() {
         bail!(
             "Binance returned only {} candles; need {}",
             candles.len(),
-            config.slow_ema
+            config.warmup()
         );
     }
     info!(candles = candles.len(), "loaded historical candles");
@@ -111,7 +145,7 @@ pub async fn fetch_candles(config: &Config, limit: usize) -> Result<Vec<Candle>>
 
 pub async fn run_stream(
     config: &Config,
-    strategy: &mut EmaCrossover,
+    strategy: &mut StrategyEngine,
     trader: &mut PaperTrader,
     database: &Database,
     alerts: &TelegramAlerter,
@@ -133,7 +167,8 @@ pub async fn run_stream(
                 Some(Ok(Message::Text(text))) => {
                     if let Some(candle) = parse_closed_candle(&text)? {
                         let price = candle.close;
-                        let signal = strategy.on_close(price);
+                        if !strategy.accepts(&candle) { continue; }
+                        let signal = strategy.on_candle(&candle);
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)?
                             .as_millis() as i64;
@@ -149,7 +184,7 @@ pub async fn run_stream(
                         };
                         let (fast, slow) = strategy.averages().unwrap_or_default();
                         debug!(price, fast_ema = fast, slow_ema = slow, close_time = candle.close_time, "candle closed");
-                        let trade = trader.on_candle(price, signal, candle.close_time);
+                        let trade = trader.on_market_candle(&candle, signal, strategy.atr(), config);
                         let equity = trader.equity(price);
                         database.record_candle(&config.symbol, &config.interval, &candle).await?;
                         if let Some(trade) = &trade {
@@ -170,5 +205,42 @@ pub async fn run_stream(
                 Some(Err(error)) => return Err(error).context("Binance WebSocket error"),
             }
         }
+    }
+}
+
+impl Candle {
+    pub fn validate(&self) -> Result<()> {
+        if [self.open, self.high, self.low, self.close]
+            .iter()
+            .any(|v| !v.is_finite() || *v <= 0.0)
+            || !self.volume.is_finite()
+            || self.volume < 0.0
+            || self.low > self.open.min(self.close)
+            || self.high < self.open.max(self.close)
+        {
+            bail!("invalid OHLCV candle");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_closed_valid_ohlcv_is_accepted() {
+        let event = r#"{"k":{"o":"100","h":"102","l":"99","c":"101","v":"12","T":123,"x":true}}"#;
+        let c = parse_closed_candle(event).unwrap().unwrap();
+        assert_eq!(
+            (c.open, c.high, c.low, c.close, c.volume),
+            (100.0, 102.0, 99.0, 101.0, 12.0)
+        );
+        assert!(
+            parse_closed_candle(&event.replace("true", "false"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(parse_closed_candle(&event.replace("102", "98")).is_err());
+        assert!(parse_closed_candle(&event.replace("101", "NaN")).is_err());
     }
 }

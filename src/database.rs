@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use sqlx::{
-    FromRow, SqlitePool,
+    FromRow, Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 
@@ -127,6 +127,19 @@ impl Database {
     async fn migrate(&self) -> Result<()> {
         sqlx::query("CREATE TABLE IF NOT EXISTS candles (id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, interval TEXT NOT NULL, close_time INTEGER NOT NULL, close REAL NOT NULL, UNIQUE(symbol, interval, close_time))")
             .execute(&self.pool).await?;
+        let columns = sqlx::query("PRAGMA table_info(candles)")
+            .fetch_all(&self.pool)
+            .await?;
+        for column in ["open", "high", "low", "volume"] {
+            if !columns
+                .iter()
+                .any(|row| row.get::<String, _>("name") == column)
+            {
+                sqlx::query(&format!("ALTER TABLE candles ADD COLUMN {column} REAL"))
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_candles_symbol_interval_time ON candles(symbol, interval, close_time DESC)")
             .execute(&self.pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS trades (id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL, price REAL NOT NULL, quantity REAL NOT NULL, fee REAL NOT NULL, realized_pnl REAL NOT NULL, reason TEXT NOT NULL)")
@@ -143,6 +156,8 @@ impl Database {
         )
         .execute(&self.pool)
         .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS position_risk (id INTEGER PRIMARY KEY CHECK(id=1), entry_fee REAL, stop REAL, target REAL)").execute(&self.pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS protection_risk (symbol TEXT PRIMARY KEY, stop_fraction REAL NOT NULL, target_fraction REAL NOT NULL)").execute(&self.pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS bot_state (id INTEGER PRIMARY KEY CHECK(id = 1), cash REAL NOT NULL, position_quantity REAL, entry_price REAL, last_price REAL NOT NULL, equity REAL NOT NULL, updated_at INTEGER NOT NULL)")
             .execute(&self.pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS exchange_orders (id INTEGER PRIMARY KEY, environment TEXT NOT NULL, symbol TEXT NOT NULL, exchange_order_id INTEGER NOT NULL, client_order_id TEXT NOT NULL, side TEXT NOT NULL, status TEXT NOT NULL, executed_quantity REAL NOT NULL, quote_quantity REAL NOT NULL, timestamp INTEGER NOT NULL, UNIQUE(environment, exchange_order_id), UNIQUE(environment, client_order_id))")
@@ -254,8 +269,9 @@ impl Database {
     }
 
     pub async fn record_candle(&self, symbol: &str, interval: &str, candle: &Candle) -> Result<()> {
-        sqlx::query("INSERT INTO candles(symbol, interval, close_time, close) VALUES (?, ?, ?, ?) ON CONFLICT(symbol, interval, close_time) DO UPDATE SET close = excluded.close")
+        sqlx::query("INSERT INTO candles(symbol, interval, close_time, close, open, high, low, volume) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(symbol, interval, close_time) DO UPDATE SET close=excluded.close, open=excluded.open, high=excluded.high, low=excluded.low, volume=excluded.volume")
             .bind(symbol).bind(interval).bind(candle.close_time).bind(candle.close)
+            .bind(candle.open).bind(candle.high).bind(candle.low).bind(candle.volume)
             .execute(&self.pool).await?;
         Ok(())
     }
@@ -420,6 +436,20 @@ impl Database {
             .bind(environment).bind(symbol).fetch_optional(&self.pool).await?)
     }
 
+    pub async fn save_protection_risk(&self, symbol: &str, stop: f64, target: f64) -> Result<()> {
+        sqlx::query("INSERT INTO protection_risk(symbol, stop_fraction, target_fraction) VALUES (?, ?, ?) ON CONFLICT(symbol) DO UPDATE SET stop_fraction=excluded.stop_fraction, target_fraction=excluded.target_fraction")
+            .bind(symbol).bind(stop).bind(target).execute(&self.pool).await?;
+        Ok(())
+    }
+    pub async fn protection_risk(&self, symbol: &str) -> Result<Option<(f64, f64)>> {
+        Ok(sqlx::query_as(
+            "SELECT stop_fraction, target_fraction FROM protection_risk WHERE symbol=?",
+        )
+        .bind(symbol)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     pub async fn save_state(
         &self,
         timestamp: i64,
@@ -427,19 +457,31 @@ impl Database {
         last_price: f64,
         equity: f64,
     ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO position_risk(id, entry_fee, stop, target) VALUES(1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET entry_fee=excluded.entry_fee, stop=excluded.stop, target=excluded.target")
+            .bind(state.entry_fee).bind(state.stop).bind(state.target).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO equity_snapshots(timestamp, cash, equity, position_quantity, price) VALUES (?, ?, ?, ?, ?)")
             .bind(timestamp).bind(state.cash).bind(equity).bind(state.position_quantity).bind(last_price)
-            .execute(&self.pool).await?;
+            .execute(&mut *tx).await?;
         sqlx::query("INSERT INTO bot_state(id, cash, position_quantity, entry_price, last_price, equity, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET cash=excluded.cash, position_quantity=excluded.position_quantity, entry_price=excluded.entry_price, last_price=excluded.last_price, equity=excluded.equity, updated_at=excluded.updated_at")
             .bind(state.cash).bind(state.position_quantity).bind(state.entry_price)
-            .bind(last_price).bind(equity).bind(timestamp).execute(&self.pool).await?;
+            .bind(last_price).bind(equity).bind(timestamp).execute(&mut *tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 
     pub async fn load_trader_state(&self) -> Result<Option<TraderState>> {
         let row = sqlx::query_as::<_, StatusRow>("SELECT cash, position_quantity, entry_price, last_price, equity, updated_at FROM bot_state WHERE id=1")
             .fetch_optional(&self.pool).await?;
+        let risk: Option<(Option<f64>, Option<f64>, Option<f64>)> =
+            sqlx::query_as("SELECT entry_fee, stop, target FROM position_risk WHERE id=1")
+                .fetch_optional(&self.pool)
+                .await?;
+        let (entry_fee, stop, target) = risk.unwrap_or_default();
         Ok(row.map(|row| TraderState {
+            entry_fee,
+            stop,
+            target,
             cash: row.cash,
             position_quantity: row.position_quantity,
             entry_price: row.entry_price,
@@ -725,5 +767,44 @@ mod tests {
             .unwrap();
         assert!(loss_halt.halted);
         assert_eq!(loss_halt.consecutive_losses, 2);
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    #[tokio::test]
+    async fn position_risk_round_trip_and_clear() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let state = TraderState {
+            cash: 500.0,
+            position_quantity: Some(5.0),
+            entry_price: Some(100.0),
+            entry_fee: Some(0.5),
+            stop: Some(96.0),
+            target: Some(106.0),
+        };
+        db.save_state(1, state, 100.0, 1000.0).await.unwrap();
+        let loaded = db.load_trader_state().await.unwrap().unwrap();
+        assert_eq!(
+            (loaded.stop, loaded.target, loaded.entry_fee),
+            (Some(96.0), Some(106.0), Some(0.5))
+        );
+        db.save_state(
+            2,
+            TraderState {
+                cash: 1000.0,
+                position_quantity: None,
+                entry_price: None,
+                entry_fee: None,
+                stop: None,
+                target: None,
+            },
+            100.0,
+            1000.0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.load_trader_state().await.unwrap().unwrap().stop, None);
     }
 }

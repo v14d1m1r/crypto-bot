@@ -15,7 +15,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct Database {
-    pool: SqlitePool,
+    pub(crate) pool: SqlitePool,
 }
 
 #[derive(Debug, FromRow)]
@@ -157,6 +157,7 @@ impl Database {
         .execute(&self.pool)
         .await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS position_risk (id INTEGER PRIMARY KEY CHECK(id=1), entry_fee REAL, stop REAL, target REAL)").execute(&self.pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS pending_testnet_oco (symbol TEXT PRIMARY KEY, client_id TEXT NOT NULL UNIQUE)").execute(&self.pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS protection_risk (symbol TEXT PRIMARY KEY, stop_fraction REAL NOT NULL, target_fraction REAL NOT NULL)").execute(&self.pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS bot_state (id INTEGER PRIMARY KEY CHECK(id = 1), cash REAL NOT NULL, position_quantity REAL, entry_price REAL, last_price REAL NOT NULL, equity REAL NOT NULL, updated_at INTEGER NOT NULL)")
             .execute(&self.pool).await?;
@@ -176,6 +177,14 @@ impl Database {
             .execute(&self.pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS testnet_budget_flows (symbol TEXT NOT NULL, trade_id INTEGER NOT NULL, timestamp INTEGER NOT NULL, quote_delta TEXT NOT NULL, base_delta TEXT NOT NULL, PRIMARY KEY(symbol, trade_id))")
             .execute(&self.pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS testnet_realized_fills (symbol TEXT NOT NULL, trade_id INTEGER NOT NULL, timestamp INTEGER NOT NULL, pnl REAL NOT NULL, PRIMARY KEY(symbol,trade_id))").execute(&self.pool).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_testnet_realized_time ON testnet_realized_fills(symbol,timestamp)").execute(&self.pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS testnet_reconciling (symbol TEXT PRIMARY KEY)")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS testnet_replay (symbol TEXT PRIMARY KEY, next_id INTEGER NOT NULL, quantity TEXT NOT NULL, cost TEXT NOT NULL)").execute(&self.pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS testnet_order_totals (symbol TEXT NOT NULL, order_id INTEGER NOT NULL, totals TEXT NOT NULL, PRIMARY KEY(symbol, order_id))").execute(&self.pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS exchange_summary_links (environment TEXT NOT NULL, symbol TEXT NOT NULL, order_id INTEGER NOT NULL, trade_row INTEGER NOT NULL UNIQUE REFERENCES trades(id), PRIMARY KEY(environment,symbol,order_id))").execute(&self.pool).await?;
         sqlx::query("PRAGMA optimize").execute(&self.pool).await?;
         Ok(())
     }
@@ -216,6 +225,7 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn record_budget_flow(
         &self,
         symbol: &str,
@@ -284,6 +294,7 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn record_exchange_trade_once(
         &self,
         environment: &str,
@@ -296,10 +307,17 @@ impl Database {
             .bind(environment).bind(symbol).bind(exchange_order_id)
             .execute(&mut *transaction).await?.rows_affected() == 1;
         if inserted {
-            sqlx::query("INSERT INTO trades(timestamp, symbol, side, price, quantity, fee, realized_pnl, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+            let row = sqlx::query("INSERT INTO trades(timestamp, symbol, side, price, quantity, fee, realized_pnl, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
                 .bind(trade.timestamp).bind(symbol).bind(trade.side).bind(trade.price)
                 .bind(trade.quantity).bind(trade.fee).bind(trade.realized_pnl).bind(trade.reason)
-                .execute(&mut *transaction).await?;
+                .execute(&mut *transaction).await?.last_insert_rowid();
+            sqlx::query("INSERT INTO exchange_summary_links VALUES(?,?,?,?)")
+                .bind(environment)
+                .bind(symbol)
+                .bind(exchange_order_id)
+                .bind(row)
+                .execute(&mut *transaction)
+                .await?;
         }
         transaction.commit().await?;
         Ok(inserted)
@@ -325,6 +343,7 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn exchange_order_status(
         &self,
         environment: &str,
@@ -337,27 +356,6 @@ impl Database {
         .bind(exchange_order_id)
         .fetch_optional(&self.pool)
         .await?)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn record_exchange_fill(
-        &self,
-        environment: &str,
-        symbol: &str,
-        trade_id: i64,
-        exchange_order_id: i64,
-        price: f64,
-        quantity: f64,
-        quote_quantity: f64,
-        commission: f64,
-        commission_asset: &str,
-        timestamp: i64,
-    ) -> Result<()> {
-        sqlx::query("INSERT INTO exchange_fills(environment, symbol, trade_id, exchange_order_id, price, quantity, quote_quantity, commission, commission_asset, timestamp) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(environment, symbol, trade_id) DO UPDATE SET exchange_order_id=excluded.exchange_order_id, price=excluded.price, quantity=excluded.quantity, quote_quantity=excluded.quote_quantity, commission=excluded.commission, commission_asset=excluded.commission_asset, timestamp=excluded.timestamp")
-            .bind(environment).bind(symbol).bind(trade_id).bind(exchange_order_id)
-            .bind(price).bind(quantity).bind(quote_quantity).bind(commission)
-            .bind(commission_asset).bind(timestamp).execute(&self.pool).await?;
-        Ok(())
     }
 
     pub async fn recent_exchange_fills(&self, limit: i64) -> Result<Vec<ExchangeFillRow>> {
@@ -374,9 +372,26 @@ impl Database {
     ) -> Result<RiskStatusRow> {
         const UTC_DAY_MS: i64 = 86_400_000;
         let utc_day_start = timestamp.div_euclid(UTC_DAY_MS) * UTC_DAY_MS;
-        let daily_realized_pnl: f64 = sqlx::query_scalar("SELECT COALESCE(SUM(realized_pnl), 0.0) FROM trades WHERE symbol=? AND side='SELL' AND timestamp>=? AND timestamp<?")
-            .bind(symbol).bind(utc_day_start).bind(utc_day_start + UTC_DAY_MS)
-            .fetch_one(&self.pool).await?;
+        // Replayed sell fills belong to their execution day, including when
+        // one order spans midnight. Keep unreplayed legacy/paper summaries.
+        let daily_realized_pnl: f64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(pnl),0.0) FROM (
+                SELECT realized_pnl AS pnl FROM trades t
+                WHERE symbol=?1 AND side='SELL' AND timestamp>=?2 AND timestamp<?3
+                AND NOT EXISTS (
+                    SELECT 1 FROM exchange_summary_links l JOIN testnet_order_totals o
+                    ON l.symbol=o.symbol AND l.order_id=o.order_id
+                    WHERE ?4='testnet' AND l.environment=?4 AND l.trade_row=t.id)
+                UNION ALL
+                SELECT pnl FROM testnet_realized_fills
+                WHERE ?4='testnet' AND symbol=?1 AND timestamp>=?2 AND timestamp<?3)",
+        )
+        .bind(symbol)
+        .bind(utc_day_start)
+        .bind(utc_day_start + UTC_DAY_MS)
+        .bind(environment)
+        .fetch_one(&self.pool)
+        .await?;
         let entries_today: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM trades WHERE symbol=? AND side='BUY' AND timestamp>=? AND timestamp<?")
             .bind(symbol).bind(utc_day_start).bind(utc_day_start + UTC_DAY_MS)
             .fetch_one(&self.pool).await?;
@@ -434,6 +449,29 @@ impl Database {
     ) -> Result<Option<RiskStatusRow>> {
         Ok(sqlx::query_as("SELECT environment, symbol, utc_day_start, halted, reason, daily_realized_pnl, entries_today, consecutive_losses, updated_at FROM risk_state WHERE environment=? AND symbol=?")
             .bind(environment).bind(symbol).fetch_optional(&self.pool).await?)
+    }
+
+    pub async fn begin_oco(&self, symbol: &str) -> Result<String> {
+        Ok(sqlx::query_scalar("INSERT INTO pending_testnet_oco(symbol, client_id) VALUES (?, 'cruxO' || lower(hex(randomblob(12)))) RETURNING client_id")
+            .bind(symbol).fetch_one(&self.pool).await?)
+    }
+
+    pub async fn pending_oco(&self, symbol: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT client_id FROM pending_testnet_oco WHERE symbol=?")
+                .bind(symbol)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn finish_oco(&self, symbol: &str, client_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM pending_testnet_oco WHERE symbol=? AND client_id=?")
+            .bind(symbol)
+            .bind(client_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn save_protection_risk(&self, symbol: &str, stop: f64, target: f64) -> Result<()> {

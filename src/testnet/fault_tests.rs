@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 
 use super::*;
-use crate::config::ExecutionMode;
+use crate::{config::ExecutionMode, trader::Trade};
 
 struct MockExchange {
     account: Value,
@@ -24,6 +24,9 @@ struct MockExchange {
     trades: Vec<Value>,
     fail_account_requests: AtomicUsize,
     protection_installed: AtomicBool,
+    open_quantity: Mutex<Option<String>>,
+    lose_oco_ack: AtomicBool,
+    reject_oco: AtomicBool,
     oco_calls: AtomicUsize,
     market_calls: AtomicUsize,
     requested_quotes: Mutex<Vec<String>>,
@@ -38,6 +41,9 @@ impl MockExchange {
             trades,
             fail_account_requests: AtomicUsize::new(0),
             protection_installed: AtomicBool::new(false),
+            open_quantity: Mutex::new(None),
+            lose_oco_ack: AtomicBool::new(false),
+            reject_oco: AtomicBool::new(false),
             oco_calls: AtomicUsize::new(0),
             market_calls: AtomicUsize::new(0),
             requested_quotes: Mutex::new(Vec::new()),
@@ -64,15 +70,47 @@ async fn account(State(state): State<Arc<MockExchange>>) -> Response {
 }
 
 async fn all_orders(State(state): State<Arc<MockExchange>>) -> Json<Vec<Value>> {
-    Json(state.orders.clone())
+    Json(state.orders.iter().rev().take(100).rev().cloned().collect())
 }
 
-async fn account_trades(State(state): State<Arc<MockExchange>>) -> Json<Vec<Value>> {
-    Json(state.trades.clone())
+async fn account_trades(
+    State(state): State<Arc<MockExchange>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<Vec<Value>> {
+    let from = query["fromId"].parse::<i64>().unwrap();
+    let order = query.get("orderId").map(|id| id.parse::<i64>().unwrap());
+    let mut rows: Vec<_> = state
+        .trades
+        .iter()
+        .filter(|fill| {
+            fill["id"].as_i64().unwrap() >= from && order.is_none_or(|id| fill["orderId"] == id)
+        })
+        .cloned()
+        .collect();
+    rows.sort_by_key(|fill| fill["id"].as_i64());
+    rows.truncate(1000);
+    Json(rows)
 }
 
-async fn query_order(State(state): State<Arc<MockExchange>>) -> Json<Value> {
-    Json(state.orders.first().cloned().unwrap_or_else(|| json!({})))
+async fn query_order(
+    State(state): State<Arc<MockExchange>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<Value> {
+    Json(
+        state
+            .orders
+            .iter()
+            .find(|o| {
+                query
+                    .get("orderId")
+                    .is_some_and(|id| o["orderId"].as_i64().unwrap().to_string() == *id)
+                    || query
+                        .get("origClientOrderId")
+                        .is_some_and(|id| o["clientOrderId"] == *id)
+            })
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+    )
 }
 
 async fn place_market(
@@ -90,7 +128,7 @@ async fn open_orders(State(state): State<Arc<MockExchange>>) -> Json<Vec<Value>>
     if state.protection_installed.load(Ordering::SeqCst) {
         Json(vec![json!({
             "symbol": "BTCUSDT", "orderId": 901, "clientOrderId": "cruxT901",
-            "orderListId": 999, "status": "NEW", "side": "SELL",
+            "orderListId": 999, "status": "NEW", "side": "SELL", "origQty":state.open_quantity.lock().unwrap().clone(),
             "executedQty": "0", "cummulativeQuoteQty": "0"
         })])
     } else {
@@ -105,12 +143,59 @@ async fn average_price() -> Json<Value> {
 async fn place_oco(
     State(state): State<Arc<MockExchange>>,
     Query(query): Query<HashMap<String, String>>,
-) -> Json<Value> {
+) -> Response {
+    let reply = oco_response(&query["listClientOrderId"]);
+    *state.open_quantity.lock().unwrap() = query.get("quantity").cloned();
     state.requested_protection.lock().unwrap().push(query);
     state.oco_calls.fetch_add(1, Ordering::SeqCst);
+    if state.reject_oco.load(Ordering::SeqCst) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"code": -1013, "msg":"Filter failure"})),
+        )
+            .into_response();
+    }
     state.protection_installed.store(true, Ordering::SeqCst);
+    if state.lose_oco_ack.load(Ordering::SeqCst) {
+        return (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({"code":-1007,"msg":"status unknown"})),
+        )
+            .into_response();
+    }
+    reply.into_response()
+}
+
+async fn cancel_list(State(state): State<Arc<MockExchange>>) -> Json<Value> {
+    state.protection_installed.store(false, Ordering::SeqCst);
+    Json(json!({}))
+}
+
+async fn query_list(
+    State(state): State<Arc<MockExchange>>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if state.protection_installed.load(Ordering::SeqCst)
+        && state
+            .requested_protection
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|params| params.get("listClientOrderId") == query.get("origClientOrderId"))
+    {
+        oco_response(&query["origClientOrderId"]).into_response()
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"code":-2013,"msg":"Order does not exist"})),
+        )
+            .into_response()
+    }
+}
+
+fn oco_response(id: &str) -> Json<Value> {
     Json(json!({
-        "orderListId": 999,
+        "orderListId": 999, "listClientOrderId": id, "symbol":"BTCUSDT",
         "transactionTime": 2_000,
         "listOrderStatus": "EXECUTING",
         "orders": [
@@ -128,6 +213,7 @@ async fn spawn_mock(state: Arc<MockExchange>) -> (String, JoinHandle<()>) {
         .route("/api/v3/order", get(query_order).post(place_market))
         .route("/api/v3/openOrders", get(open_orders))
         .route("/api/v3/avgPrice", get(average_price))
+        .route("/api/v3/orderList", get(query_list).delete(cancel_list))
         .route("/api/v3/orderList/oco", post(place_oco))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -174,6 +260,7 @@ fn trader(rest_base: String, quantity: Decimal, entry: Option<Decimal>) -> Testn
         last_risk_alert: None,
         last_reconnect_alert_ms: None,
         connection_warning_active: false,
+        working_market_order: false,
     }
 }
 
@@ -388,19 +475,7 @@ async fn fault_harness_retains_recovered_dust_without_order_attempts() {
 
 #[tokio::test]
 async fn fault_harness_strategy_buy_combines_dust_and_installs_protection() {
-    let state = Arc::new(MockExchange::new(
-        account_json("0.108", "990"),
-        vec![json!({
-            "symbol": "BTCUSDT", "orderId": 99, "clientOrderId": "cruxB99",
-            "orderListId": -1, "transactTime": 1201, "status": "FILLED", "side": "BUY",
-            "executedQty": "0.1", "cummulativeQuoteQty": "10"
-        })],
-        vec![json!({
-            "id": 900, "orderId": 99, "price": "100", "qty": "0.1",
-            "quoteQty": "10", "commission": "0", "commissionAsset": "BTC",
-            "time": 1201, "isBuyer": true
-        })],
-    ));
+    let state = buy_exchange();
     let (base, server) = spawn_mock(state.clone()).await;
     let database = Database::connect("sqlite::memory:").await.unwrap();
     let mut trader = trader(base, Decimal::new(8, 3), Some(Decimal::from(80)));
@@ -434,29 +509,16 @@ async fn fault_harness_strategy_buy_combines_dust_and_installs_protection() {
 #[tokio::test]
 async fn fault_harness_completed_sale_preserves_dust_and_clears_protection() {
     let database = Database::connect("sqlite::memory:").await.unwrap();
-    let mut trader = trader(
-        String::new(),
-        Decimal::new(108, 3),
-        Some(Decimal::from(100)),
-    );
+    let state = Arc::new(MockExchange::new(
+        account_json("0.008", "10"),
+        vec![execution(901, "SELL", "FILLED", "0.1", "10")],
+        vec![fill(902, 901, false, "0.1", "10", "0", "USDT")],
+    ));
+    let (base, server) = spawn_mock(state).await;
+    let mut trader = trader(base, Decimal::new(108, 3), Some(Decimal::from(100)));
     trader.protective_list_id = Some(999);
-    let order = ExecutedOrder {
-        order_id: 901,
-        client_order_id: "cruxT901".into(),
-        timestamp: 2000,
-        side: "SELL".into(),
-        status: "FILLED".into(),
-        executed_base: Decimal::new(1, 1),
-        net_base: Decimal::new(1, 1),
-        gross_quote: Decimal::from(10),
-        net_quote: Decimal::from(10),
-        quote_fee_equivalent: Decimal::ZERO,
-        fills: Vec::new(),
-    };
-    trader
-        .apply_reconciled_sell(&config(), &database, order, "test residual")
-        .await
-        .unwrap();
+    trader.reconcile(&config(), &database).await.unwrap();
+    server.abort();
     assert_eq!(trader.tracked_quantity, Decimal::new(8, 3));
     assert_eq!(trader.entry_price, Some(Decimal::from(100)));
     assert_eq!(trader.protective_list_id, None);
@@ -703,7 +765,7 @@ async fn fault_harness_ignores_duplicate_execution_reports() {
         order_id: 111,
         cumulative_quantity: "0.1".into(),
         cumulative_quote: "10".into(),
-        transaction_time: 1_301,
+        original_client_id: String::new(),
     };
 
     trader
@@ -776,5 +838,385 @@ async fn fault_harness_v2_risk_sizing_and_persisted_oco() {
         assert_eq!(request["belowStopPrice"], "96");
         assert_eq!(request["aboveStopPrice"], "106");
     }
+    server.abort();
+}
+
+fn buy_exchange() -> Arc<MockExchange> {
+    Arc::new(MockExchange::new(
+        account_json("0.108", "990"),
+        vec![json!({
+            "symbol": "BTCUSDT", "orderId": 99, "clientOrderId": "cruxB99",
+            "orderListId": -1, "transactTime": 1201, "status": "FILLED", "side": "BUY",
+            "executedQty": "0.1", "cummulativeQuoteQty": "10"
+        })],
+        vec![json!({
+            "id": 900, "orderId": 99, "price": "100", "qty": "0.1",
+            "quoteQty": "10", "commission": "0", "commissionAsset": "BTC",
+            "time": 1201, "isBuyer": true
+        })],
+    ))
+}
+
+fn buy_candle() -> Candle {
+    Candle {
+        close_time: now_ms().unwrap(),
+        open: 100.0,
+        close: 100.0,
+        low: 100.0,
+        high: 100.0,
+        volume: 1.0,
+    }
+}
+
+#[tokio::test]
+async fn lost_oco_ack_blocks_orders_and_recovers_by_client_id_after_restart() {
+    let state = buy_exchange();
+    state.lose_oco_ack.store(true, Ordering::SeqCst);
+    let (base, server) = spawn_mock(state.clone()).await;
+    let database = Database::connect("sqlite::memory:").await.unwrap();
+    let mut first = trader(base.clone(), Decimal::ZERO, None);
+    let config = config();
+    let result = first
+        .on_candle(&config, &database, &buy_candle(), Some(Signal::Buy))
+        .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("protection unconfirmed")
+    );
+    let id = database.pending_oco(&config.symbol).await.unwrap().unwrap();
+    assert_eq!(
+        state.requested_protection.lock().unwrap()[0]["listClientOrderId"],
+        id
+    );
+    drop(first);
+    let mut restarted = trader(base, Decimal::ZERO, None);
+    // A temporarily missing list cannot be treated as a rejection.
+    state.protection_installed.store(false, Ordering::SeqCst);
+    assert!(restarted.reconcile(&config, &database).await.is_err());
+    assert_eq!(
+        database.pending_oco(&config.symbol).await.unwrap(),
+        Some(id)
+    );
+    state.protection_installed.store(true, Ordering::SeqCst);
+    restarted.reconcile(&config, &database).await.unwrap();
+    assert_eq!(restarted.protective_list_id, Some(999));
+    assert!(
+        database
+            .pending_oco(&config.symbol)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(state.market_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.oco_calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn confirmed_oco_filter_rejection_releases_intent() {
+    let state = buy_exchange();
+    state.reject_oco.store(true, Ordering::SeqCst);
+    let (base, server) = spawn_mock(state.clone()).await;
+    let database = Database::connect("sqlite::memory:").await.unwrap();
+    let mut trader = trader(base, Decimal::new(1, 1), Some(Decimal::from(100)));
+    let error = trader
+        .install_protection(&config(), &database)
+        .await
+        .unwrap_err();
+    assert!(error.is::<ProtectionRejected>());
+    assert!(database.pending_oco("BTCUSDT").await.unwrap().is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn local_leg_write_failure_after_acceptance_keeps_pending_oco() {
+    let state = buy_exchange();
+    let (base, server) = spawn_mock(state.clone()).await;
+    let database = Database::connect("sqlite::memory:").await.unwrap();
+    // Conflict on the unique client ID when recording the second OCO leg.
+    database
+        .record_exchange_order(
+            "testnet", "BTCUSDT", 9002, "cruxS902", "SELL", "CANCELED", 0.0, 0.0, 1,
+        )
+        .await
+        .unwrap();
+    let mut first = trader(base, Decimal::ZERO, None);
+    let result = first
+        .on_candle(&config(), &database, &buy_candle(), Some(Signal::Buy))
+        .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("protection unconfirmed")
+    );
+    assert!(database.pending_oco("BTCUSDT").await.unwrap().is_some());
+    assert!(state.protection_installed.load(Ordering::SeqCst));
+    assert_eq!(state.market_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.oco_calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+fn execution(id: i64, side: &str, status: &str, qty: &str, quote: &str) -> Value {
+    json!({"symbol":"BTCUSDT", "orderId":id, "clientOrderId":format!("crux{id}"),
+        "orderListId":-1,"side":side,"status":status,"executedQty":qty,"cummulativeQuoteQty":quote})
+}
+
+fn fill(id: i64, order: i64, buy: bool, qty: &str, quote: &str, fee: &str, asset: &str) -> Value {
+    let price = Decimal::from_str(quote).unwrap() / Decimal::from_str(qty).unwrap();
+    json!({"id":id,"orderId":order,"isBuyer":buy,"qty":qty,"quoteQty":quote,"price":price.to_string(),"commission":fee,"commissionAsset":asset,"time":1000+id})
+}
+
+#[tokio::test]
+async fn partial_exit_then_cancel_recovers_additional_fill_once() {
+    let mut partial = execution(20, "SELL", "PARTIALLY_FILLED", "0.04", "4.40");
+    partial["orderListId"] = json!(999);
+    let buy = execution(10, "BUY", "FILLED", "0.101", "10.1");
+    let mut fills = vec![
+        fill(1, 10, true, "0.101", "10.1", "0.001", "BTC"),
+        fill(2, 20, false, "0.04", "4.40", "0.02", "USDT"),
+    ];
+    let path = std::env::temp_dir().join(format!(
+        "crypto-bot-replay-{}-{}.db",
+        std::process::id(),
+        now_ms().unwrap()
+    ));
+    let url = format!("sqlite://{}?mode=rwc", path.display());
+    let db = Database::connect(&url).await.unwrap();
+    let mut cfg = config();
+    cfg.testnet_budget = Some(100.0);
+    db.initialize_budget(
+        "BTCUSDT",
+        100.into(),
+        Decimal::ZERO,
+        100.into(),
+        Decimal::ZERO,
+        0,
+    )
+    .await
+    .unwrap();
+    let state = Arc::new(MockExchange::new(
+        account_json("0.06", "94.28"),
+        vec![buy.clone(), partial.clone()],
+        fills.clone(),
+    ));
+    state.protection_installed.store(true, Ordering::SeqCst);
+    let (base, server) = spawn_mock(state).await;
+    let mut bot = trader(base, Decimal::ZERO, None);
+    let mut event = UserEvent {
+        event_type: "executionReport".into(),
+        symbol: "BTCUSDT".into(),
+        client_order_id: "crux20".into(),
+        original_client_id: String::new(),
+        side: "SELL".into(),
+        status: "PARTIALLY_FILLED".into(),
+        order_id: 20,
+        cumulative_quantity: "0.04".into(),
+        cumulative_quote: "4.40".into(),
+    };
+    bot.on_user_event(&cfg, &db, event).await.unwrap();
+    assert_eq!(bot.tracked_quantity, Decimal::new(6, 2));
+    assert_eq!(db.recent_trades(5).await.unwrap()[0].realized_pnl, 0.34);
+    server.abort();
+    drop(bot);
+    db.pool.close().await;
+    let db = Database::connect(&url).await.unwrap();
+
+    partial["status"] = json!("CANCELED");
+    partial["executedQty"] = json!("0.06");
+    partial["cummulativeQuoteQty"] = json!("6.80");
+    fills.push(fill(3, 20, false, "0.02", "2.40", "0.01", "USDT"));
+    fills.last_mut().unwrap()["time"] = json!(86_400_000);
+    let state = Arc::new(MockExchange::new(
+        account_json("0.04", "96.67"),
+        vec![buy, partial],
+        fills,
+    ));
+    let (base, server) = spawn_mock(state.clone()).await;
+    let mut restarted = trader(base, Decimal::ZERO, None);
+    // Binance cancellation reports may carry the original client ID in C.
+    event = UserEvent {
+        event_type: "executionReport".into(),
+        symbol: "BTCUSDT".into(),
+        client_order_id: "cancel".into(),
+        original_client_id: "crux20".into(),
+        side: "SELL".into(),
+        status: "CANCELED".into(),
+        order_id: 20,
+        cumulative_quantity: "0.06".into(),
+        cumulative_quote: "6.80".into(),
+    };
+    restarted.on_user_event(&cfg, &db, event).await.unwrap();
+    restarted.reconcile(&cfg, &db).await.unwrap();
+    let rows = db.recent_trades(5).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[0].quantity, rows[0].fee, rows[0].realized_pnl),
+        (0.06, 0.03, 0.71)
+    );
+    assert_eq!(restarted.entry_price, Some(101.into()));
+    assert_eq!(restarted.tracked_quantity, Decimal::new(4, 2));
+    assert_eq!(db.status().await.unwrap().unwrap().cash, 96.67);
+    assert_eq!(db.recent_exchange_fills(10).await.unwrap().len(), 3);
+    assert_eq!(state.market_calls.load(Ordering::SeqCst), 0);
+    let day_one = db
+        .evaluate_risk("testnet", "BTCUSDT", 1003, TestnetTrader::risk_limits(&cfg))
+        .await
+        .unwrap();
+    let day_two = db
+        .evaluate_risk(
+            "testnet",
+            "BTCUSDT",
+            86_400_001,
+            TestnetTrader::risk_limits(&cfg),
+        )
+        .await
+        .unwrap();
+    assert_eq!(day_one.daily_realized_pnl, 0.34);
+    assert_eq!(day_two.daily_realized_pnl, 0.37);
+    db.pool.close().await;
+    std::fs::remove_file(path).unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn incomplete_history_rolls_back_then_recovers_interleaved_missed_orders() {
+    let orders = vec![
+        execution(20, "SELL", "CANCELED", "1", "110"),
+        execution(10, "BUY", "FILLED", "2", "200"),
+        execution(40, "SELL", "FILLED", "2", "280"),
+        execution(30, "BUY", "FILLED", "1", "140"),
+    ];
+    let mut fills = vec![
+        fill(10, 10, true, "2", "200", "0", "BTC"),
+        fill(11, 20, false, "1", "110", "1", "USDT"),
+        fill(12, 30, true, "1", "140", "0", "BTC"),
+    ];
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let cfg = config();
+    let state = Arc::new(MockExchange::new(
+        account_json("0", "1000"),
+        orders.clone(),
+        fills.clone(),
+    ));
+    let (base, server) = spawn_mock(state).await;
+    let mut first = trader(base, Decimal::ZERO, None);
+    assert!(
+        first
+            .reconcile(&cfg, &db)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("incomplete fills")
+    );
+    assert!(db.recent_trades(10).await.unwrap().is_empty());
+    assert!(db.recent_exchange_fills(10).await.unwrap().is_empty());
+    server.abort();
+    fills.push(fill(13, 40, false, "2", "280", "1", "USDT"));
+    let (base, server) = spawn_mock(Arc::new(MockExchange::new(
+        account_json("0", "1000"),
+        orders,
+        fills,
+    )))
+    .await;
+    let mut restarted = trader(base, Decimal::ZERO, None);
+    restarted.reconcile(&cfg, &db).await.unwrap();
+    restarted.reconcile(&cfg, &db).await.unwrap();
+    let rows = db.recent_trades(10).await.unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].realized_pnl, 39.0);
+    assert_eq!(rows[2].realized_pnl, 9.0);
+    assert!(restarted.tracked_quantity.is_zero());
+    server.abort();
+}
+
+#[tokio::test]
+async fn replay_pages_over_one_thousand_fills_and_recovers_order_outside_recent_window() {
+    let mut orders = vec![execution(1, "BUY", "FILLED", "1001", "1001")];
+    for id in 2..=102 {
+        let mut other = execution(id, "BUY", "CANCELED", "0", "0");
+        other["clientOrderId"] = json!(format!("external{id}"));
+        orders.push(other);
+    }
+    let fills = (0..1001)
+        .map(|id| fill(id, 1, true, "1", "1", "0", "BTC"))
+        .collect();
+    let state = Arc::new(MockExchange::new(
+        account_json("1001", "1000"),
+        orders,
+        fills,
+    ));
+    state.protection_installed.store(true, Ordering::SeqCst);
+    let (base, server) = spawn_mock(state).await;
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let mut bot = trader(base, Decimal::ZERO, None);
+    bot.reconcile(&config(), &db).await.unwrap();
+    bot.reconcile(&config(), &db).await.unwrap();
+    assert_eq!(bot.tracked_quantity, 1001.into());
+    assert_eq!(db.recent_trades(10).await.unwrap().len(), 1);
+    assert_eq!(db.recent_exchange_fills(2000).await.unwrap().len(), 1001);
+    server.abort();
+}
+
+#[tokio::test]
+async fn partial_buy_protects_filled_slice_and_resizes_after_expiry() {
+    let first_fill = fill(1, 10, true, "0.1", "10", "0", "BTC");
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let cfg = config();
+    let state = Arc::new(MockExchange::new(
+        account_json("0.1", "90"),
+        vec![execution(10, "BUY", "PARTIALLY_FILLED", "0.1", "10")],
+        vec![first_fill.clone()],
+    ));
+    let (base, server) = spawn_mock(state.clone()).await;
+    let mut first = trader(base, Decimal::ZERO, None);
+    first
+        .on_candle(&cfg, &db, &buy_candle(), Some(Signal::Buy))
+        .await
+        .unwrap();
+    assert!(first.working_market_order);
+    first
+        .on_candle(&cfg, &db, &buy_candle(), Some(Signal::Sell))
+        .await
+        .unwrap();
+    assert_eq!(state.market_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.open_quantity.lock().unwrap().as_deref(), Some("0.1"));
+    assert_eq!(
+        db.status().await.unwrap().unwrap().position_quantity,
+        Some(0.1)
+    );
+    server.abort();
+    let state = Arc::new(MockExchange::new(
+        account_json("0.2", "79"),
+        vec![execution(10, "BUY", "EXPIRED", "0.2", "21")],
+        vec![first_fill, fill(2, 10, true, "0.1", "11", "0", "BTC")],
+    ));
+    state.protection_installed.store(true, Ordering::SeqCst);
+    *state.open_quantity.lock().unwrap() = Some("0.1".into());
+    let (base, server) = spawn_mock(state.clone()).await;
+    let mut restarted = trader(base, Decimal::ZERO, None);
+    restarted.reconcile(&cfg, &db).await.unwrap();
+    assert_eq!(restarted.entry_price, Some(105.into()));
+    assert_eq!(db.recent_trades(5).await.unwrap().len(), 1);
+    assert_eq!(state.open_quantity.lock().unwrap().as_deref(), Some("0.2"));
+    assert_eq!(state.market_calls.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn legacy_summary_is_adopted_once_on_first_replay() {
+    let state = buy_exchange();
+    let (base, server) = spawn_mock(state).await;
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    sqlx::query("INSERT INTO trades(timestamp,symbol,side,price,quantity,fee,realized_pnl,reason) VALUES(1201,'BTCUSDT','BUY',100,0.1,0,0,'EMA crossover')").execute(&db.pool).await.unwrap();
+    sqlx::query("INSERT INTO exchange_trade_records(environment,symbol,exchange_order_id) VALUES('testnet','BTCUSDT',99)").execute(&db.pool).await.unwrap();
+    let mut restarted = trader(base, Decimal::ZERO, None);
+    restarted.reconcile(&config(), &db).await.unwrap();
+    restarted.reconcile(&config(), &db).await.unwrap();
+    let rows = db.recent_trades(5).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].reason, "EMA crossover");
     server.abort();
 }

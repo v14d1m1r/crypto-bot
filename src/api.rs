@@ -44,6 +44,13 @@ pub async fn serve(database: Database, config: Config) -> Result<()> {
     Ok(())
 }
 
+fn unavailable(reason: &str) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"ok":false, "ready_for_entries":false, "reason":reason})),
+    )
+}
+
 async fn health(State(state): State<SharedState>) -> (StatusCode, Json<Value>) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -55,27 +62,41 @@ async fn health(State(state): State<SharedState>) -> (StatusCode, Json<Value>) {
         .await
     {
         Ok(value) => value,
-        Err(_) => {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"ok": false, "reason": "database query failed"})),
-            );
-        }
+        Err(_) => return unavailable("database query failed"),
     };
     let Some(latest_candle) = latest_candle else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"ok": false, "reason": "no closed candle recorded"})),
-        );
+        return unavailable("no closed candle recorded");
     };
     let age_ms = now.saturating_sub(latest_candle);
     let stale = state.config.candle_is_stale(latest_candle, now);
-    let risk = state
+    let testnet = state.config.mode == crate::config::ExecutionMode::Testnet;
+    let risk = match state
         .database
         .risk_status(&state.config.mode.to_string(), &state.config.symbol)
         .await
-        .ok()
-        .flatten();
+    {
+        Ok(None) if testnet => return unavailable("risk state unavailable"),
+        Ok(risk) => risk,
+        Err(_) => return unavailable("risk state unavailable"),
+    };
+    if testnet {
+        match sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM testnet_reconciling WHERE symbol=?)",
+        )
+        .bind(&state.config.symbol)
+        .fetch_one(&state.database.pool)
+        .await
+        {
+            Ok(true) => return unavailable("exchange reconciliation pending"),
+            Err(_) => return unavailable("exchange reconciliation state unavailable"),
+            Ok(false) => {}
+        }
+        match state.database.pending_oco(&state.config.symbol).await {
+            Ok(Some(_)) => return unavailable("protective order awaiting confirmation"),
+            Err(_) => return unavailable("protective order state unavailable"),
+            Ok(None) => {}
+        }
+    }
     let response = Json(json!({
         "ok": !stale,
         "ready_for_entries": !stale && !risk.as_ref().is_some_and(|risk| risk.halted),
@@ -289,6 +310,55 @@ mod tests {
         let (status, body) = health(State(state)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body.0["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn fresh_candle_cannot_override_unknown_testnet_risk_or_protection() {
+        let database = Database::connect("sqlite::memory:").await.unwrap();
+        let mut config = Config::default_for_test();
+        config.mode = crate::config::ExecutionMode::Testnet;
+        let now = now_ms();
+        database
+            .record_candle(
+                &config.symbol,
+                &config.interval,
+                &Candle {
+                    close_time: now,
+                    open: 1.0,
+                    close: 1.0,
+                    high: 1.0,
+                    low: 1.0,
+                    volume: 1.0,
+                },
+            )
+            .await
+            .unwrap();
+        let state = Arc::new(ApiState {
+            database: database.clone(),
+            config,
+        });
+        let (code, body) = health(State(state.clone())).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.0["ready_for_entries"], false);
+        database
+            .evaluate_risk(
+                "testnet",
+                "BTCUSDT",
+                now,
+                crate::database::RiskLimits {
+                    max_daily_loss_quote: 1.0,
+                    max_entries_per_day: 1,
+                    max_consecutive_losses: 1,
+                },
+            )
+            .await
+            .unwrap();
+        let id = database.begin_oco("BTCUSDT").await.unwrap();
+        let (code, body) = health(State(state.clone())).await;
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.0["reason"], "protective order awaiting confirmation");
+        database.finish_oco("BTCUSDT", &id).await.unwrap();
+        assert_eq!(health(State(state)).await.1.0["ready_for_entries"], true);
     }
 
     #[tokio::test]

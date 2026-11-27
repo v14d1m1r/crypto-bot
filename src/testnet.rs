@@ -21,8 +21,10 @@ use crate::{
     config::Config,
     database::{Database, RiskLimits, RiskStatusRow},
     strategy::{Signal, StrategyEngine},
-    trader::{Trade, TraderState},
+    trader::TraderState,
 };
+
+mod replay;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -84,7 +86,7 @@ struct OrderResponse {
     client_order_id: String,
     #[serde(default = "negative_one")]
     order_list_id: i64,
-    transact_time: Option<i64>,
+    orig_qty: Option<String>,
     status: String,
     side: String,
     executed_qty: String,
@@ -108,6 +110,8 @@ struct AccountTrade {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct OrderListResponse {
+    symbol: String,
+    list_client_order_id: String,
     order_list_id: i64,
     transaction_time: i64,
     list_order_status: String,
@@ -120,6 +124,17 @@ struct OrderSummary {
     order_id: i64,
     client_order_id: String,
 }
+
+#[derive(Debug)]
+struct ProtectionRejected(String);
+
+impl std::fmt::Display for ProtectionRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProtectionRejected {}
 
 #[derive(Debug, Deserialize)]
 struct UserEnvelope {
@@ -144,8 +159,8 @@ struct UserEvent {
     cumulative_quantity: String,
     #[serde(rename = "Z", default)]
     cumulative_quote: String,
-    #[serde(rename = "T", default)]
-    transaction_time: i64,
+    #[serde(rename = "C", default)]
+    original_client_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -178,21 +193,6 @@ pub struct SymbolRules {
 #[derive(Debug)]
 pub struct AccountSnapshot {
     balances: HashMap<String, (Decimal, Decimal)>,
-}
-
-#[derive(Debug)]
-struct ExecutedOrder {
-    order_id: i64,
-    client_order_id: String,
-    timestamp: i64,
-    side: String,
-    status: String,
-    executed_base: Decimal,
-    net_base: Decimal,
-    gross_quote: Decimal,
-    net_quote: Decimal,
-    quote_fee_equivalent: Decimal,
-    fills: Vec<AccountTrade>,
 }
 
 impl AccountSnapshot {
@@ -356,14 +356,13 @@ impl TestnetClient {
         symbol: &str,
         quote: Decimal,
         rules: &SymbolRules,
-    ) -> Result<ExecutedOrder> {
+    ) -> Result<OrderResponse> {
         rules.validate_notional(quote)?;
         self.place_market_order(
             symbol,
             "BUY",
             "quoteOrderQty",
             rules.round_quote(quote).normalize().to_string(),
-            rules,
         )
         .await
     }
@@ -373,17 +372,11 @@ impl TestnetClient {
         symbol: &str,
         quantity: Decimal,
         rules: &SymbolRules,
-    ) -> Result<ExecutedOrder> {
+    ) -> Result<OrderResponse> {
         let quantity = rules.round_quantity(quantity);
         rules.validate_quantity(quantity)?;
-        self.place_market_order(
-            symbol,
-            "SELL",
-            "quantity",
-            quantity.normalize().to_string(),
-            rules,
-        )
-        .await
+        self.place_market_order(symbol, "SELL", "quantity", quantity.normalize().to_string())
+            .await
     }
 
     async fn place_market_order(
@@ -392,8 +385,7 @@ impl TestnetClient {
         side: &str,
         quantity_name: &str,
         quantity: String,
-        rules: &SymbolRules,
-    ) -> Result<ExecutedOrder> {
+    ) -> Result<OrderResponse> {
         let client_id = format!(
             "crux{}{}",
             side.chars().next().unwrap_or('X'),
@@ -426,10 +418,19 @@ impl TestnetClient {
                     .context("order status remained unknown after request failure")?
             }
         };
-        let trades = self
-            .account_trades_for_order(symbol, response.order_id)
-            .await?;
-        ExecutedOrder::from_response_and_trades(response, trades, rules)
+        anyhow::ensure!(
+            response.symbol == symbol
+                && response.side == side
+                && response.client_order_id.starts_with("crux"),
+            "market order {} still unresolved; reconnect to reconcile fills",
+            response.order_id
+        );
+        anyhow::ensure!(
+            !terminal_order(&response.status)
+                || Decimal::from_str(&response.executed_qty)? > Decimal::ZERO,
+            "market order has no executions; reconciling"
+        );
+        Ok(response)
     }
 
     async fn query_order(&self, symbol: &str, client_id: &str) -> Result<OrderResponse> {
@@ -471,35 +472,34 @@ impl TestnetClient {
         .await
     }
 
-    async fn recent_account_trades(&self, symbol: &str) -> Result<Vec<AccountTrade>> {
-        self.signed_json(
-            Method::GET,
-            "/api/v3/myTrades",
-            vec![("symbol", symbol.into()), ("limit", "1000".into())],
-        )
-        .await
-    }
-
-    async fn account_trades_for_order(
-        &self,
-        symbol: &str,
-        order_id: i64,
-    ) -> Result<Vec<AccountTrade>> {
-        self.signed_json(
-            Method::GET,
-            "/api/v3/myTrades",
-            vec![
-                ("symbol", symbol.into()),
-                ("orderId", order_id.to_string()),
+    async fn account_trades_since(&self, symbol: &str, mut next: i64) -> Result<Vec<AccountTrade>> {
+        let mut fills = Vec::new();
+        loop {
+            let params = vec![
+                ("symbol", symbol.to_owned()),
+                ("fromId", next.to_string()),
                 ("limit", "1000".into()),
-            ],
-        )
-        .await
+            ];
+            let mut page: Vec<AccountTrade> = self
+                .signed_json(Method::GET, "/api/v3/myTrades", params)
+                .await?;
+            let full = page.len() == 1000;
+            page.sort_by_key(|fill| fill.id);
+            for fill in page {
+                anyhow::ensure!(fill.id >= next, "unexpected fill history page");
+                next = fill.id.checked_add(1).context("trade ID overflow")?;
+                fills.push(fill);
+            }
+            if !full {
+                return Ok(fills);
+            }
+        }
     }
 
     async fn place_protection(
         &self,
         symbol: &str,
+        client_id: &str,
         quantity: Decimal,
         entry: Decimal,
         stop_loss: f64,
@@ -519,26 +519,42 @@ impl TestnetClient {
                     + Decimal::from_str(&take_profit.to_string())
                         .context("invalid take profit")?),
         );
-        let stamp = self.timestamp()?;
-        let list_id = format!("cruxO{stamp}");
-        self.signed_json(
-            Method::POST,
-            "/api/v3/orderList/oco",
-            vec![
-                ("symbol", symbol.into()),
-                ("side", "SELL".into()),
-                ("quantity", quantity.normalize().to_string()),
-                ("listClientOrderId", list_id),
-                ("aboveType", "TAKE_PROFIT".into()),
-                ("aboveStopPrice", take.normalize().to_string()),
-                ("aboveClientOrderId", format!("cruxT{stamp}")),
-                ("belowType", "STOP_LOSS".into()),
-                ("belowStopPrice", stop.normalize().to_string()),
-                ("belowClientOrderId", format!("cruxS{stamp}")),
-                ("newOrderRespType", "RESULT".into()),
-            ],
-        )
-        .await
+        let suffix = client_id
+            .strip_prefix("cruxO")
+            .context("invalid OCO client ID")?;
+        let response = self
+            .signed_response(
+                Method::POST,
+                "/api/v3/orderList/oco",
+                vec![
+                    ("symbol", symbol.into()),
+                    ("side", "SELL".into()),
+                    ("quantity", quantity.normalize().to_string()),
+                    ("listClientOrderId", client_id.into()),
+                    ("aboveType", "TAKE_PROFIT".into()),
+                    ("aboveStopPrice", take.normalize().to_string()),
+                    ("aboveClientOrderId", format!("cruxT{suffix}")),
+                    ("belowType", "STOP_LOSS".into()),
+                    ("belowStopPrice", stop.normalize().to_string()),
+                    ("belowClientOrderId", format!("cruxS{suffix}")),
+                    ("newOrderRespType", "RESULT".into()),
+                ],
+            )
+            .await?;
+        if response.status() == reqwest::StatusCode::BAD_REQUEST {
+            let error: BinanceError = response.json().await?;
+            // Duplicate client IDs can refer to an existing order.
+            if matches!(error.code, -1013 | -2010)
+                && !error.msg.to_lowercase().contains("duplicate")
+            {
+                return Err(ProtectionRejected(error.msg).into());
+            }
+            bail!("uncertain OCO response {}: {}", error.code, error.msg);
+        }
+        if !response.status().is_success() {
+            return Err(binance_error(response).await);
+        }
+        Ok(response.json().await?)
     }
 
     async fn cancel_protection(&self, symbol: &str, order_list_id: i64) -> Result<()> {
@@ -663,74 +679,10 @@ impl SymbolRules {
     }
 }
 
-impl ExecutedOrder {
-    fn from_response_and_trades(
-        response: OrderResponse,
-        trades: Vec<AccountTrade>,
-        rules: &SymbolRules,
-    ) -> Result<Self> {
-        if response.symbol.is_empty() || trades.is_empty() {
-            bail!("Testnet order {} has no account trades", response.order_id);
-        }
-        let is_buy = response.side == "BUY";
-        let mut executed_base = Decimal::ZERO;
-        let mut gross_quote = Decimal::ZERO;
-        let mut base_commission = Decimal::ZERO;
-        let mut quote_commission = Decimal::ZERO;
-        let mut quote_fee_equivalent = Decimal::ZERO;
-        let mut timestamp = response.transact_time.unwrap_or(now_ms()?);
-        for trade in &trades {
-            if trade.order_id != response.order_id || trade.is_buyer != is_buy {
-                bail!(
-                    "account trade does not match Testnet order {}",
-                    response.order_id
-                );
-            }
-            let price = Decimal::from_str(&trade.price)?;
-            let quantity = Decimal::from_str(&trade.qty)?;
-            let quote_quantity = Decimal::from_str(&trade.quote_qty)?;
-            let commission = Decimal::from_str(&trade.commission)?;
-            executed_base += quantity;
-            gross_quote += quote_quantity;
-            timestamp = timestamp.max(trade.time);
-            if trade.commission_asset == rules.base_asset {
-                base_commission += commission;
-                quote_fee_equivalent += commission * price;
-            } else if trade.commission_asset == rules.quote_asset {
-                quote_commission += commission;
-                quote_fee_equivalent += commission;
-            }
-        }
-        if executed_base.is_zero() {
-            bail!(
-                "Testnet order {} has zero executed quantity",
-                response.order_id
-            );
-        }
-        let net_base = if is_buy {
-            executed_base - base_commission
-        } else {
-            executed_base + base_commission
-        };
-        let net_quote = if is_buy {
-            gross_quote + quote_commission
-        } else {
-            gross_quote - quote_commission
-        };
-        Ok(Self {
-            order_id: response.order_id,
-            client_order_id: response.client_order_id,
-            timestamp,
-            side: response.side,
-            status: response.status,
-            executed_base,
-            net_base,
-            gross_quote,
-            net_quote,
-            quote_fee_equivalent,
-            fills: trades,
-        })
-    }
+#[derive(PartialEq)]
+enum ProtectionState {
+    Settled,
+    RecheckAfterCancel,
 }
 
 pub struct TestnetTrader {
@@ -743,27 +695,10 @@ pub struct TestnetTrader {
     last_risk_alert: Option<(i64, String)>,
     last_reconnect_alert_ms: Option<i64>,
     connection_warning_active: bool,
+    working_market_order: bool,
 }
 
 impl TestnetTrader {
-    fn add_buy_to_position(&mut self, quantity: Decimal, cost: Decimal) -> Result<()> {
-        let previous_cost = if self.tracked_quantity.is_zero() {
-            Decimal::ZERO
-        } else {
-            self.tracked_quantity
-                * self
-                    .entry_price
-                    .context("retained position has no cost basis")?
-        };
-        let total_quantity = self.tracked_quantity + quantity;
-        if quantity <= Decimal::ZERO || total_quantity <= Decimal::ZERO {
-            bail!("cannot add a non-positive buy quantity");
-        }
-        self.tracked_quantity = total_quantity;
-        self.entry_price = Some((previous_cost + cost) / total_quantity);
-        Ok(())
-    }
-
     fn risk_limits(config: &Config) -> RiskLimits {
         RiskLimits {
             max_daily_loss_quote: config.max_daily_loss_quote,
@@ -837,6 +772,7 @@ impl TestnetTrader {
             last_risk_alert: None,
             last_reconnect_alert_ms: None,
             connection_warning_active: false,
+            working_market_order: false,
         };
         trader.reconcile(config, database).await?;
         Ok(trader)
@@ -848,6 +784,35 @@ impl TestnetTrader {
     /// during process startup, because order events can be missed while either
     /// WebSocket is disconnected.
     async fn reconcile(&mut self, config: &Config, database: &Database) -> Result<()> {
+        self.reconcile_event(config, database, None).await
+    }
+
+    async fn reconcile_event(
+        &mut self,
+        config: &Config,
+        database: &Database,
+        event: Option<&UserEvent>,
+    ) -> Result<()> {
+        sqlx::query("INSERT OR IGNORE INTO testnet_reconciling VALUES(?)")
+            .bind(&config.symbol)
+            .execute(&database.pool)
+            .await?;
+        // Reread executions after a confirmed resize cancellation. A leg can
+        // fill between the first snapshot and Binance processing the cancel.
+        for _ in 0..2 {
+            if self.reconcile_snapshot(config, database, event).await? == ProtectionState::Settled {
+                return Ok(());
+            }
+        }
+        bail!("protection is still changing; trading suspended")
+    }
+
+    async fn reconcile_snapshot(
+        &mut self,
+        config: &Config,
+        database: &Database,
+        event: Option<&UserEvent>,
+    ) -> Result<ProtectionState> {
         if let Some(budget) = database.budget(&config.symbol).await? {
             let configured = config
                 .testnet_budget
@@ -862,75 +827,86 @@ impl TestnetTrader {
                 );
             }
         }
+        // A POST or a local commit may have lost its reply. Resolve the original
+        // list before treating an empty open-orders snapshot as permission to trade.
+        let pending = if let Some(id) = database.pending_oco(&config.symbol).await? {
+            let list: OrderListResponse = self
+                .client
+                .signed_json(
+                    Method::GET,
+                    "/api/v3/orderList",
+                    vec![("origClientOrderId", id.clone())],
+                )
+                .await
+                .with_context(|| format!("cannot verify pending OCO {id}; trading suspended"))?;
+            anyhow::ensure!(
+                list.symbol == config.symbol && list.list_client_order_id == id,
+                "mismatched response for pending OCO {id}"
+            );
+            Some((id, list))
+        } else {
+            None
+        };
+        let mut recent_orders = self.client.recent_orders(&config.symbol).await?;
+        if let Some(event) = event {
+            let mut order = self
+                .client
+                .query_order_by_id(&config.symbol, event.order_id)
+                .await?;
+            if !order.client_order_id.starts_with("crux")
+                && event.original_client_id.starts_with("crux")
+            {
+                order.client_order_id.clone_from(&event.original_client_id);
+            }
+            anyhow::ensure!(
+                order.symbol == config.symbol
+                    && order.order_id == event.order_id
+                    && order.client_order_id.starts_with("crux")
+                    && order.side == event.side
+                    && Decimal::from_str(&order.executed_qty)?
+                        >= Decimal::from_str(&event.cumulative_quantity)?
+                    && (Decimal::from_str(&order.cummulative_quote_qty)? < Decimal::ZERO
+                        || Decimal::from_str(&order.cummulative_quote_qty)?
+                            >= Decimal::from_str(&event.cumulative_quote)?)
+                    && (!terminal_order(&event.status) || terminal_order(&order.status)),
+                "execution history has not caught up to order {}",
+                event.order_id
+            );
+            recent_orders.retain(|item| item.order_id != order.order_id);
+            recent_orders.push(order);
+        }
+        if let Some((id, list)) = &pending {
+            match list.list_order_status.as_str() {
+                "EXECUTING" => {}
+                "ALL_DONE" => {
+                    anyhow::ensure!(list.orders.len() == 2, "incomplete pending OCO {id}");
+                    for leg in &list.orders {
+                        if !recent_orders.iter().any(|o| o.order_id == leg.order_id) {
+                            recent_orders.push(
+                                self.client
+                                    .query_order_by_id(&config.symbol, leg.order_id)
+                                    .await?,
+                            );
+                        }
+                        anyhow::ensure!(
+                            recent_orders.iter().any(|o| o.order_id == leg.order_id
+                                && o.order_list_id == list.order_list_id
+                                && o.client_order_id == leg.client_order_id
+                                && terminal_order(&o.status)),
+                            "missing terminal leg for OCO {id}"
+                        );
+                    }
+                }
+                status => bail!("unresolved status {status} for OCO {id}; trading suspended"),
+            }
+        }
+        self.replay_fills(database, &config.symbol, &mut recent_orders, None)
+            .await?;
         let account = self
             .client
             .account()
             .await
-            .context("Testnet credentials or account permissions are invalid")?;
-        let recent_orders = self.client.recent_orders(&config.symbol).await?;
-        let bot_order_ids = recent_orders
-            .iter()
-            .filter(|order| order.client_order_id.starts_with("crux"))
-            .map(|order| order.order_id)
-            .collect::<std::collections::HashSet<_>>();
-        let account_trades = self.client.recent_account_trades(&config.symbol).await?;
-        for fill in account_trades
-            .iter()
-            .filter(|fill| bot_order_ids.contains(&fill.order_id))
-        {
-            Self::record_fill(database, &config.symbol, fill, &self.rules).await?;
-        }
-        if self.tracked_quantity.is_zero() {
-            let (recovered_quantity, recovered_entry) =
-                self.reconstruct_open_position(&account_trades, &bot_order_ids)?;
-            self.tracked_quantity = recovered_quantity.min(account.total(&self.rules.base_asset));
-            self.entry_price = if self.tracked_quantity > Decimal::ZERO {
-                recovered_entry
-            } else {
-                self.tracked_quantity = Decimal::ZERO;
-                None
-            };
-            if self.tracked_quantity > Decimal::ZERO {
-                warn!(quantity = %self.tracked_quantity, entry_price = ?self.entry_price,
-                    "recovered Testnet position from exact account trades after missing local state");
-            }
-        }
-        let mut missed_sells = Vec::new();
-        for order in &recent_orders {
-            if order.client_order_id.starts_with("crux") {
-                let previous = database
-                    .exchange_order_status("testnet", order.order_id)
-                    .await?;
-                if order.side == "SELL"
-                    && order.status == "FILLED"
-                    && previous.as_deref() != Some("FILLED")
-                {
-                    let fills = account_trades
-                        .iter()
-                        .filter(|fill| fill.order_id == order.order_id)
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    if !fills.is_empty() {
-                        missed_sells.push((order.clone(), fills));
-                    }
-                }
-            }
-        }
-        missed_sells.sort_by_key(|(order, _)| std::cmp::Reverse(order.order_id));
-        if self.tracked_quantity > Decimal::ZERO
-            && let Some((order, fills)) = missed_sells.into_iter().next()
-        {
-            let executed = ExecutedOrder::from_response_and_trades(order, fills, &self.rules)?;
-            let reason = if executed.client_order_id.starts_with("cruxT") {
-                "recovered exchange take profit"
-            } else if executed.client_order_id.starts_with("cruxS") {
-                "recovered exchange stop/strategy sell"
-            } else {
-                "recovered exchange execution"
-            };
-            self.apply_reconciled_sell(config, database, executed, reason)
-                .await?;
-        }
+            .context("could not verify account after fill replay")?;
         for order in &recent_orders {
             if order.client_order_id.starts_with("crux") {
                 database
@@ -948,13 +924,25 @@ impl TestnetTrader {
                     .await?;
             }
         }
-        self.protective_list_id = self
-            .client
-            .open_orders(&config.symbol)
-            .await?
-            .into_iter()
-            .find(|order| order.client_order_id.starts_with("crux") && order.order_list_id >= 0)
-            .map(|order| order.order_list_id);
+        let open = self.client.open_orders(&config.symbol).await?;
+        let standalone = open.iter().chain(recent_orders.iter()).find(|order| {
+            order.client_order_id.starts_with("crux")
+                && order.order_list_id < 0
+                && !terminal_order(&order.status)
+        });
+        let protective = open
+            .iter()
+            .find(|order| order.client_order_id.starts_with("crux") && order.order_list_id >= 0);
+        self.protective_list_id = protective.map(|order| order.order_list_id);
+
+        if let Some((id, list)) = pending {
+            if list.list_order_status == "EXECUTING"
+                && self.protective_list_id != Some(list.order_list_id)
+            {
+                bail!("pending OCO {id} is executing but its open order is unconfirmed");
+            }
+            database.finish_oco(&config.symbol, &id).await?;
+        }
 
         // Replay durable, deduplicated fills so a crash between an exchange fill
         // and saving bot_state cannot lose a budget purchase or credit it twice.
@@ -976,8 +964,22 @@ impl TestnetTrader {
             self.protective_list_id = None;
         }
         if previous_quantity != self.tracked_quantity {
+            // Old Testnet databases can contain a pre-reset position with no
+            // surviving fills. Only adjust that unverified opening snapshot.
+            let corrected = sqlx::query(
+                "UPDATE testnet_replay SET quantity=?,cost=? WHERE symbol=? AND next_id=0",
+            )
+            .bind(self.tracked_quantity.to_string())
+            .bind((self.tracked_quantity * self.entry_price.unwrap_or_default()).to_string())
+            .bind(&config.symbol)
+            .execute(&database.pool)
+            .await?;
+            anyhow::ensure!(
+                corrected.rows_affected() == 1,
+                "exchange balance below replayed position; trading suspended"
+            );
             warn!(previous = %previous_quantity, reconciled = %self.tracked_quantity,
-                "local Testnet position adjusted to Binance balance");
+                "adjusted legacy opening position to Testnet balance");
         }
         let price = self.client.current_price(&config.symbol).await?;
         if let Some(capital) = config.testnet_budget {
@@ -998,19 +1000,6 @@ impl TestnetTrader {
                 )
                 .await?;
         }
-        if self.tracked_quantity > Decimal::ZERO
-            && self.protective_list_id.is_none()
-            && self.rules.is_dust(self.tracked_quantity, price)
-        {
-            warn!(quantity = %self.tracked_quantity, %price,
-                min_notional = %self.rules.min_notional,
-                "retaining Testnet dust in accounting; too small for protection or sale");
-        } else if self.tracked_quantity > Decimal::ZERO && self.protective_list_id.is_none() {
-            self.install_protection(config, database)
-                .await
-                .context("tracked Testnet position has no exchange-hosted protection")?;
-        }
-
         let cash = self.portfolio_cash(config, database, &account).await?;
         let equity = cash + self.tracked_quantity * price;
         let timestamp = now_ms()?;
@@ -1034,11 +1023,46 @@ impl TestnetTrader {
             )
             .await?;
         self.refresh_risk(config, database, timestamp).await?;
+        // A working market sell can still debit the remainder. Wait for its
+        // final fills before locking that quantity in a new protective list.
+        self.working_market_order = standalone.is_some();
+        if standalone.is_some_and(|order| order.side == "SELL") {
+            return Ok(ProtectionState::Settled);
+        }
+        if let Some(leg) = protective
+            && let Some(original) = &leg.orig_qty
+        {
+            let remaining = Decimal::from_str(original)? - Decimal::from_str(&leg.executed_qty)?;
+            if remaining != self.rules.round_quantity(self.tracked_quantity) {
+                self.cancel_protection(config).await?;
+                return Ok(ProtectionState::RecheckAfterCancel);
+            }
+        }
+        if self.tracked_quantity > Decimal::ZERO
+            && self.protective_list_id.is_none()
+            && self.rules.is_dust(self.tracked_quantity, price)
+        {
+            warn!(quantity = %self.tracked_quantity, %price,
+                min_notional = %self.rules.min_notional,
+                "retaining Testnet dust in accounting; too small for protection or sale");
+        } else if self.tracked_quantity > Decimal::ZERO && self.protective_list_id.is_none() {
+            self.install_protection(config, database)
+                .await
+                .context("tracked Testnet position has no exchange-hosted protection")?;
+        }
+
+        if self.working_market_order {
+            return Ok(ProtectionState::Settled);
+        }
+        sqlx::query("DELETE FROM testnet_reconciling WHERE symbol=?")
+            .bind(&config.symbol)
+            .execute(&database.pool)
+            .await?;
         info!(base = %self.rules.base_asset, quote = %self.rules.quote_asset,
             quote_free = %cash, base_total = %account.total(&self.rules.base_asset),
             tracked_quantity = %self.tracked_quantity, protective_list_id = ?self.protective_list_id,
             "Binance Spot Testnet state reconciled");
-        Ok(())
+        Ok(ProtectionState::Settled)
     }
 
     pub async fn send_alert(&self, text: &str) {
@@ -1074,50 +1098,6 @@ impl TestnetTrader {
         }
     }
 
-    async fn record_fill(
-        database: &Database,
-        symbol: &str,
-        fill: &AccountTrade,
-        rules: &SymbolRules,
-    ) -> Result<()> {
-        database
-            .record_exchange_fill(
-                "testnet",
-                symbol,
-                fill.id,
-                fill.order_id,
-                decimal_f64(Decimal::from_str(&fill.price)?)?,
-                decimal_f64(Decimal::from_str(&fill.qty)?)?,
-                decimal_f64(Decimal::from_str(&fill.quote_qty)?)?,
-                decimal_f64(Decimal::from_str(&fill.commission)?)?,
-                &fill.commission_asset,
-                fill.time,
-            )
-            .await?;
-        let commission = Decimal::from_str(&fill.commission)?;
-        let quote_fee = if fill.commission_asset == rules.quote_asset {
-            commission
-        } else {
-            Decimal::ZERO
-        };
-        let base_fee = if fill.commission_asset == rules.base_asset {
-            commission
-        } else {
-            Decimal::ZERO
-        };
-        let quote = Decimal::from_str(&fill.quote_qty)?;
-        let base = Decimal::from_str(&fill.qty)?;
-        database
-            .record_budget_flow(
-                symbol,
-                fill.id,
-                fill.time,
-                (if fill.is_buyer { -quote } else { quote }) - quote_fee,
-                (if fill.is_buyer { base } else { -base }) - base_fee,
-            )
-            .await
-    }
-
     async fn portfolio_cash(
         &self,
         config: &Config,
@@ -1130,110 +1110,37 @@ impl TestnetTrader {
         })
     }
 
-    fn reconstruct_open_position(
-        &self,
-        account_trades: &[AccountTrade],
-        bot_order_ids: &std::collections::HashSet<i64>,
-    ) -> Result<(Decimal, Option<Decimal>)> {
-        let mut fills = account_trades
-            .iter()
-            .filter(|fill| bot_order_ids.contains(&fill.order_id))
-            .collect::<Vec<_>>();
-        fills.sort_by_key(|fill| (fill.time, fill.id));
-        let mut quantity = Decimal::ZERO;
-        let mut cost = Decimal::ZERO;
-        for fill in fills {
-            let fill_quantity = Decimal::from_str(&fill.qty)?;
-            let quote = Decimal::from_str(&fill.quote_qty)?;
-            let commission = Decimal::from_str(&fill.commission)?;
-            let base_commission = if fill.commission_asset == self.rules.base_asset {
-                commission
-            } else {
-                Decimal::ZERO
-            };
-            let quote_commission = if fill.commission_asset == self.rules.quote_asset {
-                commission
-            } else {
-                Decimal::ZERO
-            };
-            if fill.is_buyer {
-                quantity += fill_quantity - base_commission;
-                cost += quote + quote_commission;
-            } else if quantity > Decimal::ZERO {
-                let debit = (fill_quantity + base_commission).min(quantity);
-                cost -= cost / quantity * debit;
-                quantity -= debit;
-                if quantity.is_zero() {
-                    quantity = Decimal::ZERO;
-                    cost = Decimal::ZERO;
-                }
-            }
-        }
-        let entry = if quantity > Decimal::ZERO {
-            Some(cost / quantity)
-        } else {
-            None
-        };
-        Ok((quantity, entry))
-    }
-
-    async fn record_order_fills(
-        database: &Database,
-        symbol: &str,
-        order: &ExecutedOrder,
-        rules: &SymbolRules,
-    ) -> Result<()> {
-        for fill in &order.fills {
-            Self::record_fill(database, symbol, fill, rules).await?;
-        }
-        Ok(())
-    }
-
-    async fn apply_reconciled_sell(
+    async fn settle_market_execution(
         &mut self,
         config: &Config,
         database: &Database,
-        order: ExecutedOrder,
+        order: OrderResponse,
         reason: &'static str,
     ) -> Result<()> {
-        let price = order.gross_quote / order.executed_base;
-        let pnl = order.net_quote - self.entry_price.unwrap_or(price) * order.net_base;
-        self.tracked_quantity = (self.tracked_quantity - order.net_base).max(Decimal::ZERO);
-        // The filled list no longer protects any residual balance.
-        self.protective_list_id = None;
-        if self.tracked_quantity.is_zero() {
-            self.tracked_quantity = Decimal::ZERO;
-            self.entry_price = None;
-            self.protective_list_id = None;
-        }
-        let inserted = database
-            .record_exchange_trade_once(
+        let id = order.order_id;
+        let mut orders = vec![order];
+        self.replay_fills(database, &config.symbol, &mut orders, Some((id, reason)))
+            .await?;
+        let order = &orders[0];
+        database
+            .record_exchange_order(
                 "testnet",
                 &config.symbol,
-                order.order_id,
-                &Trade {
-                    timestamp: order.timestamp,
-                    side: "SELL",
-                    price: decimal_f64(price)?,
-                    quantity: decimal_f64(order.executed_base)?,
-                    fee: decimal_f64(order.quote_fee_equivalent)?,
-                    realized_pnl: decimal_f64(pnl)?,
-                    reason,
-                },
+                id,
+                &order.client_order_id,
+                &order.side,
+                &order.status,
+                decimal_f64(Decimal::from_str(&order.executed_qty)?)?,
+                decimal_f64(Decimal::from_str(&order.cummulative_quote_qty)?)?,
+                now_ms()?,
             )
             .await?;
-        if inserted {
-            self.alerts.notify(format!(
-                "CRUX TESTNET SELL\n{}\nOrder: {}\nPrice: {:.8}\nQuantity: {:.8}\nFee: {:.8}\nRealized PnL: {:.8}",
-                reason,
-                order.order_id,
-                decimal_f64(price)?,
-                decimal_f64(order.executed_base)?,
-                decimal_f64(order.quote_fee_equivalent)?,
-                decimal_f64(pnl)?
-            ));
+        if !terminal_order(&order.status) {
+            self.working_market_order = true;
+            self.reconcile(config, database).await?;
+        } else if order.side == "SELL" && !self.tracked_quantity.is_zero() {
+            self.reconcile(config, database).await?;
         }
-        info!(order_id = order.order_id, %reason, "Testnet sell reconciled from exact account trades");
         Ok(())
     }
 
@@ -1259,6 +1166,10 @@ impl TestnetTrader {
         if side == Signal::Sell && trader.tracked_quantity.is_zero() {
             bail!("manual sell refused because there is no tracked position");
         }
+        anyhow::ensure!(
+            !trader.working_market_order,
+            "manual order refused while an existing order is working"
+        );
         let price = trader.client.current_price(&config.symbol).await?;
         let candle = Candle {
             close_time: now_ms()?,
@@ -1300,17 +1211,37 @@ impl TestnetTrader {
             .protection_risk(&config.symbol)
             .await?
             .unwrap_or((config.stop_loss, config.take_profit));
-        let list = self
+        self.rules
+            .validate_quantity(self.rules.round_quantity(self.tracked_quantity))?;
+        let id = database.begin_oco(&config.symbol).await?;
+        let placement = self
             .client
             .place_protection(
                 &config.symbol,
+                &id,
                 self.tracked_quantity,
                 entry,
                 stop_loss,
                 take_profit,
                 &self.rules,
             )
-            .await?;
+            .await;
+        let list = match placement {
+            Ok(list)
+                if list.symbol == config.symbol
+                    && list.list_client_order_id == id
+                    && list.orders.len() == 2
+                    && list.list_order_status == "EXECUTING" =>
+            {
+                list
+            }
+            Ok(_) => bail!("OCO {id} already changed status; reconcile before trading"),
+            Err(error) if error.is::<ProtectionRejected>() => {
+                database.finish_oco(&config.symbol, &id).await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error.context(format!("outcome unknown for OCO {id}"))),
+        };
         for order in &list.orders {
             database
                 .record_exchange_order(
@@ -1326,6 +1257,7 @@ impl TestnetTrader {
                 )
                 .await?;
         }
+        database.finish_oco(&config.symbol, &id).await?;
         self.protective_list_id = Some(list.order_list_id);
         info!(
             order_list_id = list.order_list_id,
@@ -1358,6 +1290,13 @@ impl TestnetTrader {
         candle: &Candle,
         signal: Option<Signal>,
     ) -> Result<()> {
+        if self.working_market_order {
+            self.reconcile(config, database).await?;
+            database
+                .record_candle(&config.symbol, &config.interval, candle)
+                .await?;
+            return Ok(());
+        }
         let price = Decimal::from_f64_retain(candle.close).context("invalid candle price")?;
         let dust = self.rules.is_dust(self.tracked_quantity, price);
         // A retained residual may become tradable after a price rise.
@@ -1469,117 +1408,32 @@ impl TestnetTrader {
         };
 
         if let Some((order, reason)) = order_and_reason {
-            let was_buy = order.side == "BUY";
-            let average_price = order.gross_quote / order.executed_base;
-            let realized_pnl = if order.side == "BUY" {
-                self.add_buy_to_position(order.net_base, order.net_quote)?;
-                Decimal::ZERO
-            } else {
-                let cost = self.entry_price.unwrap_or(average_price) * order.net_base;
-                self.tracked_quantity = (self.tracked_quantity - order.net_base).max(Decimal::ZERO);
-                if self.tracked_quantity.is_zero() {
-                    self.tracked_quantity = Decimal::ZERO;
-                    self.entry_price = None;
+            let needs_initial_protection = order.side == "BUY" && terminal_order(&order.status);
+            self.settle_market_execution(config, database, order, reason)
+                .await?;
+            if needs_initial_protection
+                && !self.rules.is_dust(self.tracked_quantity, price)
+                && let Err(error) = self.install_protection(config, database).await
+            {
+                if !error.is::<ProtectionRejected>() {
+                    self.alerts.notify(format!("CRUX TESTNET CRITICAL\nOCO unconfirmed for {}. Trading suspended pending reconciliation.", config.symbol));
+                    return Err(error
+                        .context("protection unconfirmed; reconciling before any further order"));
                 }
-                order.net_quote - cost
-            };
-            let trade = Trade {
-                timestamp: order.timestamp,
-                side: if order.side == "BUY" { "BUY" } else { "SELL" },
-                price: decimal_f64(average_price)?,
-                quantity: decimal_f64(order.executed_base)?,
-                fee: decimal_f64(order.quote_fee_equivalent)?,
-                realized_pnl: decimal_f64(realized_pnl)?,
-                reason,
-            };
-            database
-                .record_exchange_order(
-                    "testnet",
-                    &config.symbol,
-                    order.order_id,
-                    &order.client_order_id,
-                    &order.side,
-                    &order.status,
-                    trade.quantity,
-                    decimal_f64(order.gross_quote)?,
-                    order.timestamp,
-                )
-                .await?;
-            Self::record_order_fills(database, &config.symbol, &order, &self.rules).await?;
-            let inserted = database
-                .record_exchange_trade_once("testnet", &config.symbol, order.order_id, &trade)
-                .await?;
-            if inserted {
-                self.alerts.notify(format!(
-                    "CRUX TESTNET {}\n{}\nOrder: {}\nPrice: {:.8}\nQuantity: {:.8}\nFee: {:.8}\nRealized PnL: {:.8}",
-                    order.side,
-                    reason,
-                    order.order_id,
-                    trade.price,
-                    trade.quantity,
-                    trade.fee,
-                    trade.realized_pnl
-                ));
-            }
-            info!(side = %order.side, order_id = order.order_id, status = %order.status,
-                quantity = %order.executed_base, quote = %order.net_quote, "Testnet market order reconciled");
-            if was_buy && let Err(error) = self.install_protection(config, database).await {
-                warn!(%error, "protection placement failed; immediately flattening Testnet position");
+                warn!(%error, "protection placement rejected; immediately flattening Testnet position");
                 self.alerts.notify(format!(
                     "CRUX TESTNET CRITICAL\nOCO protection failed: {error}\nFlattening position immediately."
                 ));
+                let account = self.client.account().await?;
+                let available = self
+                    .tracked_quantity
+                    .min(account.free(&self.rules.base_asset));
                 let emergency = self
                     .client
-                    .market_sell(&config.symbol, self.tracked_quantity, &self.rules)
+                    .market_sell(&config.symbol, available, &self.rules)
                     .await?;
-                let emergency_price = emergency.gross_quote / emergency.executed_base;
-                let emergency_pnl = emergency.net_quote
-                    - self.entry_price.unwrap_or(emergency_price) * emergency.net_base;
-                let emergency_trade = Trade {
-                    timestamp: emergency.timestamp,
-                    side: "SELL",
-                    price: decimal_f64(emergency_price)?,
-                    quantity: decimal_f64(emergency.executed_base)?,
-                    fee: decimal_f64(emergency.quote_fee_equivalent)?,
-                    realized_pnl: decimal_f64(emergency_pnl)?,
-                    reason: "protection failure",
-                };
-                self.tracked_quantity =
-                    (self.tracked_quantity - emergency.net_base).max(Decimal::ZERO);
-                if self.tracked_quantity.is_zero() {
-                    self.entry_price = None;
-                }
-                database
-                    .record_exchange_order(
-                        "testnet",
-                        &config.symbol,
-                        emergency.order_id,
-                        &emergency.client_order_id,
-                        &emergency.side,
-                        &emergency.status,
-                        decimal_f64(emergency.executed_base)?,
-                        decimal_f64(emergency.gross_quote)?,
-                        emergency.timestamp,
-                    )
+                self.settle_market_execution(config, database, emergency, "protection failure")
                     .await?;
-                Self::record_order_fills(database, &config.symbol, &emergency, &self.rules).await?;
-                let inserted = database
-                    .record_exchange_trade_once(
-                        "testnet",
-                        &config.symbol,
-                        emergency.order_id,
-                        &emergency_trade,
-                    )
-                    .await?;
-                if inserted {
-                    self.alerts.notify(format!(
-                        "CRUX TESTNET EMERGENCY SELL\nOrder: {}\nPrice: {:.8}\nQuantity: {:.8}\nRealized PnL: {:.8}",
-                        emergency.order_id,
-                        emergency_trade.price,
-                        emergency_trade.quantity,
-                        emergency_trade.realized_pnl
-                    ));
-                }
             }
         }
 
@@ -1621,88 +1475,16 @@ impl TestnetTrader {
     ) -> Result<()> {
         if event.event_type != "executionReport"
             || event.symbol != config.symbol
-            || !event.client_order_id.starts_with("crux")
+            || !(event.client_order_id.starts_with("crux")
+                || event.original_client_id.starts_with("crux"))
         {
             return Ok(());
         }
-        let previous = database
-            .exchange_order_status("testnet", event.order_id)
-            .await?;
-        if matches!(
-            previous.as_deref(),
-            Some("FILLED" | "CANCELED" | "REJECTED" | "EXPIRED")
-        ) && !matches!(
-            event.status.as_str(),
-            "FILLED" | "CANCELED" | "REJECTED" | "EXPIRED"
-        ) {
-            return Ok(());
-        }
-        let quantity = decimal_or_zero(Some(&event.cumulative_quantity));
-        let gross_quote = decimal_or_zero(Some(&event.cumulative_quote));
-        if event.status == "FILLED"
-            && event.side == "SELL"
-            && previous.as_deref() != Some("FILLED")
-            && quantity > Decimal::ZERO
+        if Decimal::from_str(&event.cumulative_quantity)? > Decimal::ZERO
+            || terminal_order(&event.status)
         {
-            let reason = if event.client_order_id.starts_with("cruxS") {
-                "exchange stop loss"
-            } else if event.client_order_id.starts_with("cruxT") {
-                "exchange take profit"
-            } else {
-                "exchange execution"
-            };
-            let response = self
-                .client
-                .query_order_by_id(&config.symbol, event.order_id)
-                .await?;
-            let fills = self
-                .client
-                .account_trades_for_order(&config.symbol, event.order_id)
-                .await?;
-            let order = ExecutedOrder::from_response_and_trades(response, fills, &self.rules)?;
-            Self::record_order_fills(database, &config.symbol, &order, &self.rules).await?;
-            let price = order.gross_quote / order.executed_base;
-            self.apply_reconciled_sell(config, database, order, reason)
-                .await?;
-            let account = self.client.account().await?;
-            let cash = self.portfolio_cash(config, database, &account).await?;
-            let equity = cash + self.tracked_quantity * price;
-            database
-                .save_state(
-                    event.transaction_time,
-                    TraderState {
-                        entry_fee: None,
-                        stop: None,
-                        target: None,
-                        cash: decimal_f64(cash)?,
-                        position_quantity: if self.tracked_quantity.is_zero() {
-                            None
-                        } else {
-                            Some(decimal_f64(self.tracked_quantity)?)
-                        },
-                        entry_price: self.entry_price.map(decimal_f64).transpose()?,
-                    },
-                    decimal_f64(price)?,
-                    decimal_f64(equity)?,
-                )
-                .await?;
-            self.refresh_risk(config, database, event.transaction_time)
-                .await?;
-            info!(order_id = event.order_id, %reason, "authoritative Testnet execution report reconciled");
+            self.reconcile_event(config, database, Some(&event)).await?;
         }
-        database
-            .record_exchange_order(
-                "testnet",
-                &config.symbol,
-                event.order_id,
-                &event.client_order_id,
-                &event.side,
-                &event.status,
-                decimal_f64(quantity)?,
-                decimal_f64(gross_quote)?,
-                event.transaction_time,
-            )
-            .await?;
         Ok(())
     }
 }
@@ -1804,6 +1586,13 @@ fn decimal_or_zero(value: Option<&str>) -> Decimal {
         .and_then(|value| Decimal::from_str(value).ok())
         .unwrap_or(Decimal::ZERO)
 }
+fn terminal_order(status: &str) -> bool {
+    matches!(
+        status,
+        "FILLED" | "CANCELED" | "REJECTED" | "EXPIRED" | "EXPIRED_IN_MATCH"
+    )
+}
+
 fn negative_one() -> i64 {
     -1
 }
@@ -1891,72 +1680,6 @@ mod tests {
         assert_eq!(
             sign_query(secret, query).unwrap(),
             "c8db56825ae71d6d79447849e617115f4a920fa2acdcab2b053c4b2838bd6b71"
-        );
-    }
-
-    fn order(side: &str, order_id: i64) -> OrderResponse {
-        OrderResponse {
-            symbol: "BTCUSDT".into(),
-            order_id,
-            client_order_id: format!("crux{side}{order_id}"),
-            order_list_id: -1,
-            transact_time: Some(1_000),
-            status: "FILLED".into(),
-            side: side.into(),
-            executed_qty: "0.1".into(),
-            cummulative_quote_qty: "10".into(),
-        }
-    }
-
-    #[test]
-    fn exact_buy_fill_subtracts_base_commission() {
-        let executed = ExecutedOrder::from_response_and_trades(
-            order("BUY", 7),
-            vec![AccountTrade {
-                id: 70,
-                order_id: 7,
-                price: "100".into(),
-                qty: "0.1".into(),
-                quote_qty: "10".into(),
-                commission: "0.0001".into(),
-                commission_asset: "BTC".into(),
-                time: 1_001,
-                is_buyer: true,
-            }],
-            &rules(),
-        )
-        .unwrap();
-        assert_eq!(executed.net_base, Decimal::from_str("0.0999").unwrap());
-        assert_eq!(executed.net_quote, Decimal::from(10));
-        assert_eq!(
-            executed.quote_fee_equivalent,
-            Decimal::from_str("0.01").unwrap()
-        );
-    }
-
-    #[test]
-    fn exact_sell_fill_subtracts_quote_commission() {
-        let executed = ExecutedOrder::from_response_and_trades(
-            order("SELL", 8),
-            vec![AccountTrade {
-                id: 80,
-                order_id: 8,
-                price: "100".into(),
-                qty: "0.1".into(),
-                quote_qty: "10".into(),
-                commission: "0.01".into(),
-                commission_asset: "USDT".into(),
-                time: 1_001,
-                is_buyer: false,
-            }],
-            &rules(),
-        )
-        .unwrap();
-        assert_eq!(executed.net_base, Decimal::from_str("0.1").unwrap());
-        assert_eq!(executed.net_quote, Decimal::from_str("9.99").unwrap());
-        assert_eq!(
-            executed.quote_fee_equivalent,
-            Decimal::from_str("0.01").unwrap()
         );
     }
 }

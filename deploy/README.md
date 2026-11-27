@@ -187,3 +187,25 @@ sudo journalctl -u crypto-bot.service -n 100 --no-pager
 ```
 
 Keep this deployment on Testnet during the soak period. A future production mode needs a separate review, database, credentials, limits, and emergency controls.
+
+### Audit a Testnet run
+
+Use the online SQLite backup from the run and execute the report locally:
+
+```bash
+sqlite3 -readonly /path/to/crypto_bot_testnet-backup.db < deploy/audit-testnet.sql
+```
+
+The report shows candle coverage, recorded orders and commissions, discrepancies between local fills and orders, and marked drawdown since budget activation. The equity section requires a single-symbol database with a funded Testnet budget and subsequent snapshots. Check for account resets and deposits before interpreting equity changes. Obtain the exchange's order and trade history for independent reconciliation. Use redacted service logs covering the same period to time protective acknowledgements and investigate interruptions.
+
+### Unconfirmed protective order
+
+The bot saves the protective order list's client ID before submission. When Binance's response is uncertain or recording an acknowledged order fails, the bot suspends execution and checks that ID during reconciliation, including on restart. If lookup keeps failing, check service status and the journal for the client ID. Check the position, order list, and fills directly on Testnet, including whether the position currently has a working stop. A crash between saving the ID and sending the request can require operator investigation. Preserve the database and logs when investigating.
+
+### Verify fill recovery on Testnet
+
+Take an online backup before upgrading. The first startup reads the available account trade history for the configured symbol and checks local fill IDs against that history. Keep the database with the same exchange account and symbol. If a Testnet reset removed history or an older trade summary cannot be identified uniquely, preserve the backup and investigate the reported fill or order ID. Later startups resume at the next saved trade ID.
+
+Partial executions update the same order summary. Each sell fill contributes realized P&L on its UTC execution day. During reconciliation, check `/api/health` for `ready_for_entries`. A working market order suspends new strategy orders while the bot continues to check fills. After a disconnect or restart, compare exchange order totals, remaining base quantity, working protection and the budget balance with the local ledger.
+
+Run the recovery cases locally with `cargo test --locked --offline testnet::fault_tests`.

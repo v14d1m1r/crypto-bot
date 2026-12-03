@@ -40,3 +40,10 @@ fn backup_script_uses_online_backup_and_path_guards() {
     assert!(script.contains("Refusing unexpected database path"));
     assert!(script.contains("Refusing unexpected backup directory"));
 }
+
+#[test]
+fn backup_service_can_open_wal_database_after_bot_stops() {
+    let unit = include_str!("../deploy/systemd/crypto-bot-backup.service");
+    assert!(unit.contains("ProtectSystem=strict"));
+    assert!(unit.contains("ReadWritePaths=/var/lib/crypto-bot /var/backups/crypto-bot"));
+}

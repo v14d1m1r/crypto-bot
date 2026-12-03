@@ -20,6 +20,7 @@ use crate::{config::ExecutionMode, trader::Trade};
 
 struct MockExchange {
     account: Value,
+    recovery_exit: Option<(Value, Value)>,
     orders: Vec<Value>,
     trades: Vec<Value>,
     fail_account_requests: AtomicUsize,
@@ -37,6 +38,7 @@ impl MockExchange {
     fn new(account: Value, orders: Vec<Value>, trades: Vec<Value>) -> Self {
         Self {
             account,
+            recovery_exit: None,
             orders,
             trades,
             fail_account_requests: AtomicUsize::new(0),
@@ -70,7 +72,13 @@ async fn account(State(state): State<Arc<MockExchange>>) -> Response {
 }
 
 async fn all_orders(State(state): State<Arc<MockExchange>>) -> Json<Vec<Value>> {
-    Json(state.orders.iter().rev().take(100).rev().cloned().collect())
+    let mut orders = state.orders.clone();
+    if state.market_calls.load(Ordering::SeqCst) > 0
+        && let Some((order, _)) = &state.recovery_exit
+    {
+        orders.push(order.clone());
+    }
+    Json(orders.into_iter().rev().take(100).collect())
 }
 
 async fn account_trades(
@@ -79,8 +87,13 @@ async fn account_trades(
 ) -> Json<Vec<Value>> {
     let from = query["fromId"].parse::<i64>().unwrap();
     let order = query.get("orderId").map(|id| id.parse::<i64>().unwrap());
-    let mut rows: Vec<_> = state
-        .trades
+    let mut trades = state.trades.clone();
+    if state.market_calls.load(Ordering::SeqCst) > 0
+        && let Some((_, fill)) = &state.recovery_exit
+    {
+        trades.push(fill.clone());
+    }
+    let mut rows: Vec<_> = trades
         .iter()
         .filter(|fill| {
             fill["id"].as_i64().unwrap() >= from && order.is_none_or(|id| fill["orderId"] == id)
@@ -96,9 +109,14 @@ async fn query_order(
     State(state): State<Arc<MockExchange>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Json<Value> {
+    let mut orders = state.orders.clone();
+    if state.market_calls.load(Ordering::SeqCst) > 0
+        && let Some((order, _)) = &state.recovery_exit
+    {
+        orders.push(order.clone());
+    }
     Json(
-        state
-            .orders
+        orders
             .iter()
             .find(|o| {
                 query
@@ -120,6 +138,12 @@ async fn place_market(
     state.market_calls.fetch_add(1, Ordering::SeqCst);
     if let Some(quote) = query.get("quoteOrderQty") {
         state.requested_quotes.lock().unwrap().push(quote.clone());
+    }
+    if query.get("side").is_some_and(|side| side == "SELL")
+        && let Some((order, _)) = &state.recovery_exit
+    {
+        assert_eq!(query["quantity"], "0.1");
+        return Json(order.clone());
     }
     Json(state.orders.first().cloned().unwrap_or_else(|| json!({})))
 }
@@ -1218,5 +1242,99 @@ async fn legacy_summary_is_adopted_once_on_first_replay() {
     let rows = db.recent_trades(5).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].reason, "EMA crossover");
+    server.abort();
+}
+
+#[tokio::test]
+async fn reset_reusing_a_trade_id_cannot_resume_from_old_checkpoint() {
+    let original = buy_exchange();
+    let mut reset_orders = original.orders.clone();
+    let mut reset_trades = original.trades.clone();
+    reset_trades[0]["time"] = json!(999_999);
+    reset_orders[0]["orderId"] = json!(123456);
+    reset_trades[0]["orderId"] = json!(123456);
+    let (base, server) = spawn_mock(original).await;
+    let database = Database::connect("sqlite::memory:").await.unwrap();
+    let mut bot = trader(base, Decimal::ZERO, None);
+    bot.reconcile(&config(), &database).await.unwrap();
+    let before = database.recent_trades(10).await.unwrap();
+    server.abort();
+
+    let reset = Arc::new(MockExchange::new(
+        account_json("1", "10000"),
+        reset_orders,
+        reset_trades,
+    ));
+    let (base, server) = spawn_mock(reset.clone()).await;
+    let mut restarted = trader(base, Decimal::ZERO, None);
+    let error = restarted.reconcile(&config(), &database).await.unwrap_err();
+    assert!(error.to_string().contains("Testnet history changed"));
+    assert_eq!(
+        database.recent_trades(10).await.unwrap().len(),
+        before.len()
+    );
+    assert_eq!(reset.market_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(reset.oco_calls.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn recovery_closes_tracked_position_after_confirmed_protection_rejection() {
+    let mut exchange = MockExchange::new(
+        account_json("0.5", "90"),
+        vec![execution(10, "BUY", "FILLED", "0.1", "10")],
+        vec![fill(1, 10, true, "0.1", "10", "0", "USDT")],
+    );
+    exchange.reject_oco.store(true, Ordering::SeqCst);
+    exchange.recovery_exit = Some((
+        execution(20, "SELL", "FILLED", "0.1", "9"),
+        fill(2, 20, false, "0.1", "9", "0.009", "USDT"),
+    ));
+    let exchange = Arc::new(exchange);
+    let (base, server) = spawn_mock(exchange.clone()).await;
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.initialize_budget(
+        "BTCUSDT",
+        100.into(),
+        Decimal::ZERO,
+        100.into(),
+        Decimal::ZERO,
+        0,
+    )
+    .await
+    .unwrap();
+    let mut config = config();
+    config.testnet_budget = Some(100.0);
+    let mut bot = trader(base, Decimal::ZERO, None);
+    bot.reconcile(&config, &db).await.unwrap();
+    bot.reconcile(&config, &db).await.unwrap();
+    assert_eq!(bot.tracked_quantity, Decimal::ZERO);
+    assert_eq!(db.status().await.unwrap().unwrap().position_quantity, None);
+    assert_eq!(db.status().await.unwrap().unwrap().cash, 98.991);
+    let trades = db.recent_trades(10).await.unwrap();
+    assert_eq!(trades.len(), 2);
+    assert_eq!(trades[0].realized_pnl, -1.009);
+    assert_eq!(trades[0].reason, "protection failure");
+    assert_eq!(exchange.market_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(exchange.oco_calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn recovery_never_sells_when_protective_ack_is_uncertain() {
+    let exchange = Arc::new(MockExchange::new(
+        account_json("0.1", "90"),
+        vec![execution(10, "BUY", "FILLED", "0.1", "10")],
+        vec![fill(1, 10, true, "0.1", "10", "0", "USDT")],
+    ));
+    exchange.lose_oco_ack.store(true, Ordering::SeqCst);
+    let (base, server) = spawn_mock(exchange.clone()).await;
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let mut bot = trader(base, Decimal::ZERO, None);
+    assert!(bot.reconcile(&config(), &db).await.is_err());
+    bot.reconcile(&config(), &db).await.unwrap();
+    assert_eq!(bot.protective_list_id, Some(999));
+    assert_eq!(exchange.market_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(exchange.oco_calls.load(Ordering::SeqCst), 1);
     server.abort();
 }

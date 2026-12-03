@@ -14,4 +14,4 @@ NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/backups/crypto-bot
+ReadWritePaths=/var/lib/crypto-bot /var/backups/crypto-bot

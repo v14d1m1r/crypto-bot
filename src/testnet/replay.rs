@@ -20,8 +20,12 @@ impl Totals {
         anyhow::ensure!(
             self.base == Decimal::from_str(&order.executed_qty)?
                 && (quote < Decimal::ZERO || self.quote == quote),
-            "incomplete fills for order {}; trading suspended",
-            order.order_id
+            "incomplete fills for order {}: local base={}, exchange base={}, local quote={}, exchange quote={}; trading suspended (check Testnet reset history)",
+            order.order_id,
+            self.base,
+            order.executed_qty,
+            self.quote,
+            quote
         );
         Ok(())
     }
@@ -134,6 +138,33 @@ impl TestnetTrader {
                 .bind(symbol)
                 .fetch_optional(&database.pool)
                 .await?;
+        if checkpoint.is_some() {
+            // Trade IDs can restart or be reused after a Testnet reset. Verify
+            // the last committed fill's identity before trusting the saved cursor.
+            let anchor: Option<(i64,i64,i64)> = sqlx::query_as(
+                "SELECT trade_id,exchange_order_id,timestamp FROM exchange_fills WHERE environment='testnet' AND symbol=? ORDER BY trade_id DESC LIMIT 1")
+                .bind(symbol).fetch_optional(&database.pool).await?;
+            if let Some((id, order, time)) = anchor {
+                let rows: Vec<AccountTrade> = self
+                    .client
+                    .signed_json(
+                        Method::GET,
+                        "/api/v3/myTrades",
+                        vec![
+                            ("symbol", symbol.to_owned()),
+                            ("fromId", id.to_string()),
+                            ("limit", "1".into()),
+                        ],
+                    )
+                    .await?;
+                anyhow::ensure!(
+                    rows.first().is_some_and(|fill| fill.id == id
+                        && fill.order_id == order
+                        && fill.time == time),
+                    "Testnet history changed: saved fill {id} for order {order} is missing or was reused; preserve this run and start a fresh Testnet database after confirming the reset"
+                );
+            }
+        }
         let start = checkpoint.as_ref().map_or(0, |row| row.0);
         let fills = self.client.account_trades_since(symbol, start).await?;
         if checkpoint.is_none() {

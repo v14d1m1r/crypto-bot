@@ -1046,9 +1046,16 @@ impl TestnetTrader {
                 min_notional = %self.rules.min_notional,
                 "retaining Testnet dust in accounting; too small for protection or sale");
         } else if self.tracked_quantity > Decimal::ZERO && self.protective_list_id.is_none() {
-            self.install_protection(config, database)
-                .await
-                .context("tracked Testnet position has no exchange-hosted protection")?;
+            if let Err(error) = self.install_protection(config, database).await {
+                if !error.is::<ProtectionRejected>() || self.working_market_order {
+                    return Err(
+                        error.context("tracked Testnet position has no exchange-hosted protection")
+                    );
+                }
+                self.flatten_unprotected(config, database, &error.to_string())
+                    .await?;
+                return Ok(ProtectionState::RecheckAfterCancel);
+            }
         }
 
         if self.working_market_order {
@@ -1117,6 +1124,26 @@ impl TestnetTrader {
         order: OrderResponse,
         reason: &'static str,
     ) -> Result<()> {
+        let working = !terminal_order(&order.status);
+        let selling = order.side == "SELL";
+        self.persist_market_execution(config, database, order, reason)
+            .await?;
+        if working {
+            self.working_market_order = true;
+            self.reconcile(config, database).await?;
+        } else if selling && !self.tracked_quantity.is_zero() {
+            self.reconcile(config, database).await?;
+        }
+        Ok(())
+    }
+
+    async fn persist_market_execution(
+        &mut self,
+        config: &Config,
+        database: &Database,
+        order: OrderResponse,
+        reason: &'static str,
+    ) -> Result<()> {
         let id = order.order_id;
         let mut orders = vec![order];
         self.replay_fills(database, &config.symbol, &mut orders, Some((id, reason)))
@@ -1135,12 +1162,37 @@ impl TestnetTrader {
                 now_ms()?,
             )
             .await?;
-        if !terminal_order(&order.status) {
-            self.working_market_order = true;
-            self.reconcile(config, database).await?;
-        } else if order.side == "SELL" && !self.tracked_quantity.is_zero() {
-            self.reconcile(config, database).await?;
-        }
+        Ok(())
+    }
+
+    async fn flatten_unprotected(
+        &mut self,
+        config: &Config,
+        database: &Database,
+        reason: &str,
+    ) -> Result<()> {
+        // Only callers with an explicit exchange rejection reach this path.
+        // Recheck open orders and free base immediately before submitting a sell.
+        let open = self.client.open_orders(&config.symbol).await?;
+        anyhow::ensure!(
+            !open
+                .iter()
+                .any(|order| order.client_order_id.starts_with("crux")),
+            "orders appeared after protection rejection; reconcile before selling"
+        );
+        let account = self.client.account().await?;
+        let quantity = self.rules.round_quantity(
+            self.tracked_quantity
+                .min(account.free(&self.rules.base_asset)),
+        );
+        self.rules.validate_quantity(quantity)?;
+        self.alerts.notify(format!("CRUX TESTNET CRITICAL\nProtection rejected: {reason}\nClosing tracked quantity {quantity} for {}.",config.symbol));
+        let exit = self
+            .client
+            .market_sell(&config.symbol, quantity, &self.rules)
+            .await?;
+        self.persist_market_execution(config, database, exit, "protection failure")
+            .await?;
         Ok(())
     }
 

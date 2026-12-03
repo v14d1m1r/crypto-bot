@@ -209,3 +209,36 @@ Take an online backup before upgrading. The first startup reads the available ac
 Partial executions update the same order summary. Each sell fill contributes realized P&L on its UTC execution day. During reconciliation, check `/api/health` for `ready_for_entries`. A working market order suspends new strategy orders while the bot continues to check fills. After a disconnect or restart, compare exchange order totals, remaining base quantity, working protection and the budget balance with the local ledger.
 
 Run the recovery cases locally with `cargo test --locked --offline testnet::fault_tests`.
+
+### Resume after a confirmed Binance Testnet data reset
+
+A Testnet reset deletes exchange history and can reuse trade and order IDs. A database from the previous exchange run must be archived before starting a new run. The reset starts a fresh local budget and P&L history. Existing archive folders and backups retain the old results. Check current balances and orders through the API using `deploy/check-testnet-fill.py` with the service environment. The Testnet key management website does not provide the Spot wallet screens described for the main Binance website.
+
+For the default deployment paths, stop the bot, make a verified backup, and archive the SQLite files:
+
+```bash
+sudo systemctl stop crypto-bot.service
+sudo systemctl start crypto-bot-backup.service
+sudo journalctl -u crypto-bot-backup.service -n 5 --no-pager
+```
+
+Continue after the backup service reports success:
+
+```bash
+archive="/var/lib/crypto-bot/reset-$(date -u +%Y%m%dT%H%M%S%NZ)"
+sudo install -d -o crypto-bot -g crypto-bot -m 0700 "$archive"
+for suffix in "" "-wal" "-shm"; do
+    if sudo test -e "/var/lib/crypto-bot/crypto_bot_testnet.db$suffix"; then
+        sudo mv -- "/var/lib/crypto-bot/crypto_bot_testnet.db$suffix" "$archive/"
+    fi
+done
+sudo systemctl reset-failed crypto-bot.service
+sudo systemctl start crypto-bot.service
+sudo journalctl -u crypto-bot.service -n 40 --no-pager
+```
+
+Keep `BOT_MODE=testnet`. The bot reconstructs bot-owned executions still available in the current exchange history and initializes a new allocation from `BOT_TESTNET_BUDGET`. This requires sufficient Testnet funds. When the service runs, check `curl --fail-with-body http://127.0.0.1:3001/api/health` after the next closed candle.
+
+### Protection rejected during startup
+
+A recovered position can have an entry price whose stop and target no longer bracket the current market price. If Binance explicitly rejects protection, recovery checks open orders again and attempts a market sell capped at the tracked quantity and available base balance. It then replays the exit and refreshes position and budget state before resuming. An uncertain protection response retains its pending ID and requires reconciliation. Deploy this behavior with Testnet credentials and review the protection failure alert and recorded sell after startup.

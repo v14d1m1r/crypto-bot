@@ -97,10 +97,25 @@ async fn health(State(state): State<SharedState>) -> (StatusCode, Json<Value>) {
             Ok(None) => {}
         }
     }
+    let control = match state
+        .database
+        .trading_control(&state.config.mode.to_string(), &state.config.symbol)
+        .await
+    {
+        Ok(None) if testnet => return unavailable("equity control unavailable"),
+        Ok(value) => value,
+        Err(_) => return unavailable("equity control unavailable"),
+    };
+    let control_block = control.as_ref().and_then(|value| value.entry_block());
+    let control_stale = control.as_ref().is_some_and(|value| {
+        now.saturating_sub(value.updated_at) > state.config.stale_data_seconds.saturating_mul(1000)
+    });
     let response = Json(json!({
         "ok": !stale,
-        "ready_for_entries": !stale && !risk.as_ref().is_some_and(|risk| risk.halted),
-        "reason": if stale { Some("market data is stale") } else { None },
+        "ready_for_entries": !stale && !control_stale && control_block.is_none() && !risk.as_ref().is_some_and(|risk| risk.halted),
+        "reason": if stale { Some("market data is stale") } else if control_stale { Some("equity control is stale") } else { control_block.or_else(||risk.as_ref().and_then(|value|value.reason.as_deref())) },
+        "paused": control.as_ref().is_some_and(|value|value.paused),
+        "drawdown_halted": control.as_ref().is_some_and(|value|value.drawdown_halted),
         "last_candle_time": latest_candle,
         "candle_age_seconds": age_ms / 1_000,
         "stale_after_seconds": state.config.stale_data_seconds,
@@ -137,9 +152,15 @@ async fn status(State(state): State<SharedState>) -> ApiResult {
         .risk_status(&environment, &state.config.symbol)
         .await
         .map_err(internal)?;
+    let control = state
+        .database
+        .trading_control(&environment, &state.config.symbol)
+        .await
+        .map_err(internal)?;
     Ok(Json(json!({
         "bot": status,
         "risk": risk,
+        "control": control,
         "budget": budget.as_ref().map(|budget| json!({"initial_equity": starting_cash, "started_at": budget.started_at})),
         "config": { "symbol": state.config.symbol, "interval": state.config.interval,
             "strategy": state.config.strategy, "risk_per_trade": state.config.risk_per_trade,
@@ -148,6 +169,7 @@ async fn status(State(state): State<SharedState>) -> ApiResult {
             "position_fraction": state.config.position_fraction,
             "max_order_quote": state.config.max_order_quote,
             "max_daily_loss_quote": state.config.max_daily_loss_quote,
+            "max_drawdown": state.config.max_drawdown,
             "max_entries_per_day": state.config.max_entries_per_day,
             "max_consecutive_losses": state.config.max_consecutive_losses }
     })))
@@ -358,7 +380,33 @@ mod tests {
         assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body.0["reason"], "protective order awaiting confirmation");
         database.finish_oco("BTCUSDT", &id).await.unwrap();
-        assert_eq!(health(State(state)).await.1.0["ready_for_entries"], true);
+        database
+            .observe_equity("testnet", "BTCUSDT", 100.0, 0.05, now)
+            .await
+            .unwrap();
+        assert_eq!(
+            health(State(state.clone())).await.1.0["ready_for_entries"],
+            true
+        );
+        database
+            .set_paused("testnet", "BTCUSDT", true)
+            .await
+            .unwrap();
+        let (_, body) = health(State(state.clone())).await;
+        assert_eq!(body.0["paused"], true);
+        assert_eq!(body.0["ok"], true);
+        assert_eq!(body.0["ready_for_entries"], false);
+        database
+            .set_paused("testnet", "BTCUSDT", false)
+            .await
+            .unwrap();
+        database
+            .observe_equity("testnet", "BTCUSDT", 94.0, 0.05, now + 1)
+            .await
+            .unwrap();
+        let (_, body) = health(State(state)).await;
+        assert_eq!(body.0["drawdown_halted"], true);
+        assert_eq!(body.0["ready_for_entries"], false);
     }
 
     #[tokio::test]

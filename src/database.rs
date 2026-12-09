@@ -185,6 +185,7 @@ impl Database {
         sqlx::query("CREATE TABLE IF NOT EXISTS testnet_replay (symbol TEXT PRIMARY KEY, next_id INTEGER NOT NULL, quantity TEXT NOT NULL, cost TEXT NOT NULL)").execute(&self.pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS testnet_order_totals (symbol TEXT NOT NULL, order_id INTEGER NOT NULL, totals TEXT NOT NULL, PRIMARY KEY(symbol, order_id))").execute(&self.pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS exchange_summary_links (environment TEXT NOT NULL, symbol TEXT NOT NULL, order_id INTEGER NOT NULL, trade_row INTEGER NOT NULL UNIQUE REFERENCES trades(id), PRIMARY KEY(environment,symbol,order_id))").execute(&self.pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS trading_controls (environment TEXT NOT NULL, symbol TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0, peak_equity REAL, equity REAL, drawdown REAL NOT NULL DEFAULT 0, drawdown_halted INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(environment,symbol))").execute(&self.pool).await?;
         sqlx::query("PRAGMA optimize").execute(&self.pool).await?;
         Ok(())
     }

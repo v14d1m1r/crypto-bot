@@ -741,7 +741,7 @@ impl TestnetTrader {
         database: &Database,
         timestamp: i64,
     ) -> Result<RiskStatusRow> {
-        let risk = database
+        let mut risk = database
             .evaluate_risk(
                 "testnet",
                 &config.symbol,
@@ -749,6 +749,14 @@ impl TestnetTrader {
                 Self::risk_limits(config),
             )
             .await?;
+        let control = database
+            .trading_control("testnet", &config.symbol)
+            .await?
+            .context("equity control unavailable")?;
+        if let Some(reason) = control.entry_block() {
+            risk.halted = true;
+            risk.reason = Some(reason.to_owned());
+        }
         if risk.halted {
             let reason = risk.reason.as_deref().unwrap_or("risk limit reached");
             warn!(
@@ -1048,6 +1056,15 @@ impl TestnetTrader {
                 },
                 decimal_f64(price)?,
                 decimal_f64(equity)?,
+            )
+            .await?;
+        database
+            .observe_equity(
+                "testnet",
+                &config.symbol,
+                decimal_f64(equity)?,
+                config.max_drawdown,
+                timestamp,
             )
             .await?;
         self.refresh_risk(config, database, timestamp).await?;
@@ -1378,6 +1395,19 @@ impl TestnetTrader {
             return Ok(());
         }
         let price = Decimal::from_f64_retain(candle.close).context("invalid candle price")?;
+        if !config.candle_is_stale(candle.close_time, now_ms()?) {
+            let account = self.client.account().await?;
+            let cash = self.portfolio_cash(config, database, &account).await?;
+            database
+                .observe_equity(
+                    "testnet",
+                    &config.symbol,
+                    decimal_f64(cash + self.tracked_quantity * price)?,
+                    config.max_drawdown,
+                    candle.close_time,
+                )
+                .await?;
+        }
         let dust = self.rules.is_dust(self.tracked_quantity, price);
         // A retained residual may become tradable after a price rise.
         if self.tracked_quantity > Decimal::ZERO && !dust && self.protective_list_id.is_none() {
@@ -1455,19 +1485,28 @@ impl TestnetTrader {
                         info!(%available, %quote, "Testnet buy skipped: allocated cash is below the minimum order value");
                         None
                     } else {
-                        database
-                            .save_protection_risk(
-                                &config.symbol,
-                                config.stop_loss,
-                                config.take_profit,
-                            )
-                            .await?;
-                        Some((
-                            self.client
-                                .market_buy(&config.symbol, quote, &self.rules)
-                                .await?,
-                            "EMA crossover",
-                        ))
+                        let control = database
+                            .trading_control("testnet", &config.symbol)
+                            .await?
+                            .context("equity control unavailable")?;
+                        if let Some(reason) = control.entry_block() {
+                            info!(reason, "buy blocked immediately before submission");
+                            None
+                        } else {
+                            database
+                                .save_protection_risk(
+                                    &config.symbol,
+                                    config.stop_loss,
+                                    config.take_profit,
+                                )
+                                .await?;
+                            Some((
+                                self.client
+                                    .market_buy(&config.symbol, quote, &self.rules)
+                                    .await?,
+                                "EMA crossover",
+                            ))
+                        }
                     }
                 }
             }
@@ -1542,6 +1581,17 @@ impl TestnetTrader {
                 decimal_f64(equity)?,
             )
             .await?;
+        if !stale_entry {
+            database
+                .observe_equity(
+                    "testnet",
+                    &config.symbol,
+                    decimal_f64(equity)?,
+                    config.max_drawdown,
+                    candle.close_time,
+                )
+                .await?;
+        }
         self.refresh_risk(config, database, candle.close_time)
             .await?;
         Ok(())

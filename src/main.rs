@@ -3,6 +3,7 @@ mod api;
 mod backtest;
 mod binance;
 mod config;
+mod controls;
 mod database;
 #[cfg(test)]
 mod deployment_tests;
@@ -60,6 +61,49 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&reports)?);
             Ok(())
         }
+        "pause" | "resume" | "control-status" | "drawdown-reset" => {
+            let database = Database::connect(&config.database_url).await?;
+            let environment = config.mode.to_string();
+            match command.as_str() {
+                "pause" => {
+                    database
+                        .set_paused(&environment, &config.symbol, true)
+                        .await?
+                }
+                "resume" => {
+                    database
+                        .set_paused(&environment, &config.symbol, false)
+                        .await?
+                }
+                "drawdown-reset" => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_millis() as i64;
+                    database
+                        .reset_drawdown(
+                            &environment,
+                            &config.symbol,
+                            now,
+                            config.stale_data_seconds.saturating_mul(1000),
+                        )
+                        .await?;
+                }
+                _ => {}
+            }
+            let control = database
+                .trading_control(&environment, &config.symbol)
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "environment": environment, "symbol": config.symbol,
+                    "max_drawdown": config.max_drawdown,
+                    "entry_block": control.as_ref().and_then(|value|value.entry_block()),
+                    "control": control,
+                }))?
+            );
+            Ok(())
+        }
         "serve" => run_api(config).await,
         "testnet-check" => testnet::TestnetTrader::validate(&config).await,
         "testnet-buy" => testnet::TestnetTrader::manual(&config, strategy::Signal::Buy).await,
@@ -71,7 +115,7 @@ async fn main() -> Result<()> {
         }
         _ => {
             anyhow::bail!(
-                "unknown command '{command}'; use bot, backtest, backtest-compare, serve, testnet-check, testnet-buy, testnet-sell, or telegram-check"
+                "unknown command '{command}'; use bot, pause, resume, control-status, drawdown-reset, backtest, backtest-compare, serve, testnet-check, testnet-buy, testnet-sell, or telegram-check"
             )
         }
     }

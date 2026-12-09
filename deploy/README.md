@@ -242,3 +242,37 @@ Keep `BOT_MODE=testnet`. The bot reconstructs bot-owned executions still availab
 ### Protection rejected during startup
 
 A recovered position can have an entry price whose stop and target no longer bracket the current market price. If Binance explicitly rejects protection, recovery checks open orders again and attempts a market sell capped at the tracked quantity and available base balance. It then replays the exit and refreshes position and budget state before resuming. An uncertain protection response retains its pending ID and requires reconciliation. Deploy this behavior with Testnet credentials and review the protection failure alert and recorded sell after startup.
+
+### Pause entries and manage drawdown
+
+The updated binary adds `pause`, `resume`, `control-status` and `drawdown-reset`. Load the service's environment for these commands so they address the same database and symbol as the running bot. Run this function on the server:
+
+```bash
+bot_control() {
+    sudo systemd-run --quiet --wait --pipe --collect \
+      --property=User=crypto-bot \
+      --property=EnvironmentFile=/etc/crypto-bot/crypto-bot.env \
+      --working-directory=/var/lib/crypto-bot \
+      /opt/crypto-bot/bin/crypto-bot "$1"
+}
+bot_control control-status
+```
+
+Use `bot_control pause` to block new buys and `bot_control resume` to release the operator pause. The bot continues processing market data, exchange executions, strategy sells, and protective orders while paused. Manual Testnet buys use the same entry gate. An order already being submitted can complete after pause is requested. Allow it to reconcile and check position state.
+
+`BOT_MAX_DRAWDOWN=0.05` sets a 5% limit from the recorded equity peak. The default is 0.05. Equity includes the tracked open position, with the persistent budget used when configured. The baseline starts at the first fresh observation after this feature is enabled. New highs raise the saved peak. Restarts, UTC midnight, changing the limit and `resume` preserve an existing drawdown halt.
+
+Equity is sampled on closed candles and during Testnet reconciliation after connection or execution events. The drawdown control blocks new buys when the threshold is reached. Existing positions continue using their exits and protective orders. Sampling delay, price gaps and slippage can increase losses beyond the configured percentage.
+
+To acknowledge a drawdown halt, keep the bot running, pause entries and inspect its current state:
+
+```bash
+bot_control pause
+bot_control control-status
+```
+
+After reviewing the loss, `bot_control drawdown-reset` sets the peak to the latest sampled equity and clears the drawdown halt. It requires an operator pause and a recent positive equity sample. It preserves the pause. Then use `bot_control resume` when ready. Daily loss, entry-count, and consecutive-loss circuit breakers continue to apply independently.
+
+`/api/status` includes `control` with the peak, equity, drawdown fraction, pause and drawdown halt. `/api/health` reports `ready_for_entries=false` for a pause, drawdown halt, missing Testnet control or stale equity sample. A paused healthy process can still report `ok=true`. SQLite backups include these controls.
+
+After deploying to Testnet, run `pause`, verify the health response, restart the service, and verify that the pause persists. Observe a protected position exit while paused. Resume afterward and retain the database and logs from the exercise.

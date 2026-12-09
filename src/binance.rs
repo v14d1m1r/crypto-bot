@@ -189,6 +189,13 @@ pub async fn run_stream(
                         } else {
                             signal
                         };
+                        let control = if !config.candle_is_stale(candle.close_time,now) {
+                            Some(database.observe_equity("paper",&config.symbol,trader.equity(price),config.max_drawdown,candle.close_time).await?)
+                        } else {
+                            database.trading_control("paper",&config.symbol).await?
+                        };
+                        let blocked = control.as_ref().and_then(|control|control.entry_block()).is_some() || control.is_none();
+                        let signal = if blocked && signal == Some(crate::strategy::Signal::Buy) { None } else { signal };
                         let (fast, slow) = strategy.averages().unwrap_or_default();
                         debug!(price, fast_ema = fast, slow_ema = slow, close_time = candle.close_time, "candle closed");
                         let trade = trader.on_market_candle(&candle, signal, strategy.atr(), config);
@@ -203,6 +210,12 @@ pub async fn run_stream(
                             ));
                         }
                         database.save_state(candle.close_time, trader.state(), price, equity).await?;
+                        if !config.candle_is_stale(candle.close_time,now) {
+                            let after = database.observe_equity("paper",&config.symbol,equity,config.max_drawdown,candle.close_time).await?;
+                            if after.drawdown_halted && !control.as_ref().is_some_and(|before|before.drawdown_halted) {
+                                alerts.notify(format!("CRUX PAPER DRAWDOWN HALT\nEquity: {equity}\nPeak: {:?}",after.peak_equity));
+                            }
+                        }
                         info!(price, fast_ema = fast, slow_ema = slow, equity, ?signal, "strategy evaluated");
                     }
                 }

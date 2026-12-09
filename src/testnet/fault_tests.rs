@@ -1379,3 +1379,73 @@ fn unrelated_account_messages_do_not_use_execution_report_fields() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn persistent_pause_blocks_candle_buy_and_resume_releases_it() {
+    let exchange = buy_exchange();
+    let (base, server) = spawn_mock(exchange.clone()).await;
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.set_paused("testnet", "BTCUSDT", true).await.unwrap();
+    let mut bot = trader(base, Decimal::ZERO, None);
+    bot.on_candle(&config(), &db, &buy_candle(), Some(Signal::Buy))
+        .await
+        .unwrap();
+    assert_eq!(exchange.market_calls.load(Ordering::SeqCst), 0);
+    db.set_paused("testnet", "BTCUSDT", false).await.unwrap();
+    bot.on_candle(&config(), &db, &buy_candle(), Some(Signal::Buy))
+        .await
+        .unwrap();
+    assert_eq!(exchange.market_calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn unrealized_drawdown_latches_and_pause_still_allows_protected_strategy_exit() {
+    let mut exchange = MockExchange::new(
+        account_json("0.1", "90"),
+        vec![execution(10, "BUY", "FILLED", "0.1", "10")],
+        vec![fill(1, 10, true, "0.1", "10", "0", "USDT")],
+    );
+    exchange.recovery_exit = Some((
+        execution(20, "SELL", "FILLED", "0.1", "10"),
+        fill(2, 20, false, "0.1", "10", "0", "USDT"),
+    ));
+    let exchange = Arc::new(exchange);
+    let (base, server) = spawn_mock(exchange.clone()).await;
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    let mut bot = trader(base, Decimal::ZERO, None);
+    bot.reconcile(&config(), &db).await.unwrap();
+    db.set_paused("testnet", "BTCUSDT", true).await.unwrap();
+    // The loss below exists only in the marked position, before any sale.
+    let mut candle = buy_candle();
+    candle.close_time += 1;
+    candle.close = 40.0;
+    candle.low = 40.0;
+    bot.on_candle(&config(), &db, &candle, None).await.unwrap();
+    let control = db
+        .trading_control("testnet", "BTCUSDT")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(control.drawdown_halted);
+    assert_eq!(exchange.market_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bot.protective_list_id, Some(999));
+    bot.on_candle(&config(), &db, &buy_candle(), Some(Signal::Sell))
+        .await
+        .unwrap();
+    assert_eq!(exchange.market_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bot.tracked_quantity, Decimal::ZERO);
+    assert!(
+        db.trading_control("testnet", "BTCUSDT")
+            .await
+            .unwrap()
+            .unwrap()
+            .paused
+    );
+    db.set_paused("testnet", "BTCUSDT", false).await.unwrap();
+    bot.on_candle(&config(), &db, &buy_candle(), Some(Signal::Buy))
+        .await
+        .unwrap();
+    assert_eq!(exchange.market_calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}

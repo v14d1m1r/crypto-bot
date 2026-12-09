@@ -41,6 +41,7 @@ pub struct Config {
     pub testnet_secret_key: Option<String>,
     pub max_order_quote: f64,
     pub max_daily_loss_quote: f64,
+    pub max_drawdown: f64,
     pub max_entries_per_day: i64,
     pub max_consecutive_losses: i64,
     pub testnet_ws_api_base: String,
@@ -108,6 +109,7 @@ impl Config {
             testnet_api_key: optional_secret("BINANCE_TESTNET_API_KEY")?,
             testnet_secret_key: optional_secret("BINANCE_TESTNET_SECRET_KEY")?,
             max_order_quote: env_value("BOT_MAX_ORDER_QUOTE", 25.0)?,
+            max_drawdown: env_value("BOT_MAX_DRAWDOWN", 0.05)?,
             max_daily_loss_quote: env_value("BOT_MAX_DAILY_LOSS_QUOTE", 10.0)?,
             max_entries_per_day: env_value("BOT_MAX_ENTRIES_PER_DAY", 10)?,
             max_consecutive_losses: env_value("BOT_MAX_CONSECUTIVE_LOSSES", 3)?,
@@ -169,6 +171,9 @@ impl Config {
         }
         if !self.max_order_quote.is_finite() || self.max_order_quote <= 0.0 {
             bail!("BOT_MAX_ORDER_QUOTE must be positive");
+        }
+        if !self.max_drawdown.is_finite() || self.max_drawdown <= 0.0 || self.max_drawdown >= 1.0 {
+            bail!("BOT_MAX_DRAWDOWN must be greater than 0 and less than 1");
         }
         if !self.max_daily_loss_quote.is_finite() || self.max_daily_loss_quote <= 0.0 {
             bail!("BOT_MAX_DAILY_LOSS_QUOTE must be positive");
@@ -251,6 +256,7 @@ impl Config {
             testnet_secret_key: None,
             max_order_quote: 25.0,
             max_daily_loss_quote: 10.0,
+            max_drawdown: 0.05,
             max_entries_per_day: 10,
             max_consecutive_losses: 3,
             testnet_ws_api_base: "wss://ws-api.testnet.binance.vision/ws-api/v3".into(),
@@ -354,6 +360,17 @@ mod tests {
             assert!(config.validate().is_err());
         }
         config.testnet_budget = Some(100.0);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn drawdown_limit_must_be_a_positive_fraction() {
+        let mut config = Config::default_for_test();
+        for limit in [0.0, -0.1, 1.0, f64::NAN, f64::INFINITY] {
+            config.max_drawdown = limit;
+            assert!(config.validate().is_err());
+        }
+        config.max_drawdown = 0.05;
         assert!(config.validate().is_ok());
     }
 

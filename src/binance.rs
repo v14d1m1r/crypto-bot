@@ -22,8 +22,10 @@ pub struct Candle {
 
 #[derive(Debug, Deserialize)]
 struct KlineEvent {
+    #[serde(rename = "e")]
+    event_type: Option<String>,
     #[serde(rename = "k")]
-    kline: Kline,
+    kline: Option<Kline>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,20 +48,25 @@ struct Kline {
 
 pub fn parse_closed_candle(text: &str) -> Result<Option<Candle>> {
     let event: KlineEvent = serde_json::from_str(text).context("invalid Binance kline event")?;
-    if !event.kline.closed {
+    if event.event_type.as_deref() == Some("serverShutdown") {
+        bail!("Binance market stream announced serverShutdown; reconnect required");
+    }
+    let kline = event
+        .kline
+        .context("Binance kline event has no candle payload")?;
+    if !kline.closed {
         return Ok(None);
     }
     let candle = Candle {
-        open: event.kline.open.parse()?,
-        high: event.kline.high.parse()?,
-        low: event.kline.low.parse()?,
-        volume: event.kline.volume.parse()?,
-        close: event
-            .kline
+        open: kline.open.parse()?,
+        high: kline.high.parse()?,
+        low: kline.low.parse()?,
+        volume: kline.volume.parse()?,
+        close: kline
             .close
             .parse::<f64>()
             .context("invalid streamed close price")?,
-        close_time: event.kline.close_time as i64,
+        close_time: kline.close_time as i64,
     };
     candle.validate()?;
     Ok(Some(candle))
@@ -227,6 +234,13 @@ impl Candle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn server_shutdown_requests_reconnect_and_malformed_candles_still_fail() {
+        let error = parse_closed_candle(r#"{"e":"serverShutdown","E":1770123456789}"#).unwrap_err();
+        assert!(error.to_string().contains("serverShutdown"));
+        assert!(parse_closed_candle(r#"{"e":"kline"}"#).is_err());
+    }
+
     #[test]
     fn only_closed_valid_ohlcv_is_accepted() {
         let event = r#"{"k":{"o":"100","h":"102","l":"99","c":"101","v":"12","T":123,"x":true}}"#;

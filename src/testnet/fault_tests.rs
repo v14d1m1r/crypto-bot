@@ -1338,3 +1338,44 @@ async fn recovery_never_sells_when_protective_ack_is_uncertain() {
     assert_eq!(exchange.oco_calls.load(Ordering::SeqCst), 1);
     server.abort();
 }
+
+#[test]
+fn execution_report_accepts_nullable_original_id_and_validates_execution_fields() {
+    let payload = json!({"subscriptionId":0,"event":{
+        "e":"executionReport","s":"BTCUSDT","c":"crux20","C":null,
+        "S":"SELL","X":"FILLED","i":20,"z":"0.1","Z":"10"
+    }});
+    let event = serde_json::from_value::<UserEnvelope>(payload.clone())
+        .unwrap()
+        .event
+        .unwrap();
+    assert_eq!(event.original_client_id, "");
+    assert_eq!(event.cumulative_quantity, "0.1");
+    let mut missing = payload.clone();
+    missing["event"].as_object_mut().unwrap().remove("C");
+    assert!(serde_json::from_value::<UserEnvelope>(missing).is_ok());
+    let mut wrong = payload.clone();
+    wrong["event"]["C"] = json!(123);
+    assert!(serde_json::from_value::<UserEnvelope>(wrong).is_err());
+    for field in ["s", "c", "S", "X", "i", "z", "Z"] {
+        let mut invalid = payload.clone();
+        invalid["event"][field] = Value::Null;
+        assert!(
+            serde_json::from_value::<UserEnvelope>(invalid).is_err(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn unrelated_account_messages_do_not_use_execution_report_fields() {
+    let event = serde_json::from_value::<UserEnvelope>(
+        json!({"event":{"e":"listStatus","s":"BTCUSDT","c":null,"C":null}}),
+    )
+    .unwrap();
+    assert!(event.event.is_none());
+    assert!(
+        serde_json::from_value::<UserEnvelope>(json!({"event":{"e":"eventStreamTerminated"}}))
+            .is_err()
+    );
+}

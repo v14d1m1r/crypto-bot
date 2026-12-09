@@ -138,28 +138,56 @@ impl std::error::Error for ProtectionRejected {}
 
 #[derive(Debug, Deserialize)]
 struct UserEnvelope {
+    #[serde(default, deserialize_with = "execution_event")]
     event: Option<UserEvent>,
+}
+
+fn execution_event<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<UserEvent>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value.get("e").and_then(serde_json::Value::as_str) {
+        Some("executionReport") => serde_json::from_value(value)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+        Some("eventStreamTerminated") => Err(serde::de::Error::custom(
+            "Binance terminated the user-data subscription; reconnect required",
+        )),
+        Some(_) => Ok(None),
+        None => Err(serde::de::Error::custom(
+            "user-data event has no event type",
+        )),
+    }
+}
+
+fn optional_original_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Deserialize)]
 struct UserEvent {
     #[serde(rename = "e")]
     event_type: String,
-    #[serde(rename = "s", default)]
+    #[serde(rename = "s")]
     symbol: String,
-    #[serde(rename = "c", default)]
+    #[serde(rename = "c")]
     client_order_id: String,
-    #[serde(rename = "S", default)]
+    #[serde(rename = "S")]
     side: String,
-    #[serde(rename = "X", default)]
+    #[serde(rename = "X")]
     status: String,
-    #[serde(rename = "i", default)]
+    #[serde(rename = "i")]
     order_id: i64,
-    #[serde(rename = "z", default)]
+    #[serde(rename = "z")]
     cumulative_quantity: String,
-    #[serde(rename = "Z", default)]
+    #[serde(rename = "Z")]
     cumulative_quote: String,
-    #[serde(rename = "C", default)]
+    #[serde(rename = "C", default, deserialize_with = "optional_original_id")]
     original_client_id: String,
 }
 

@@ -106,12 +106,37 @@ pub struct RiskLimits {
     pub max_consecutive_losses: i64,
 }
 
+const TRADING_CONTROLS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS trading_controls (environment TEXT NOT NULL, symbol TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0, peak_equity REAL, equity REAL, drawdown REAL NOT NULL DEFAULT 0, drawdown_halted INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(environment,symbol))";
+
 impl Database {
     pub async fn connect(url: &str) -> Result<Self> {
+        Self::open(url, None).await
+    }
+
+    pub async fn connect_for(config: &crate::config::Config) -> Result<Self> {
+        let identity = if config.mode == crate::config::ExecutionMode::Live {
+            use sha2::{Digest, Sha256};
+            let (key, _) = config.credentials()?;
+            Some(format!(
+                "{}:{}",
+                config.symbol,
+                hex::encode(Sha256::digest(key.as_bytes()))
+            ))
+        } else {
+            None
+        };
+        Self::open(&config.database_url, identity.as_deref()).await
+    }
+
+    async fn open(url: &str, live_identity: Option<&str>) -> Result<Self> {
         let options = SqliteConnectOptions::from_str(url)
             .with_context(|| format!("invalid SQLite database URL: {url}"))?
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
+            .synchronous(if live_identity.is_some() {
+                SqliteSynchronous::Full
+            } else {
+                SqliteSynchronous::Normal
+            })
             .busy_timeout(Duration::from_secs(5))
             .foreign_keys(true);
         let pool = SqlitePoolOptions::new()
@@ -120,6 +145,51 @@ impl Database {
             .await
             .with_context(|| format!("failed to open SQLite database at {url}"))?;
         let database = Self { pool };
+        let mut tx = database.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let has_marker: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='live_database_identity')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Some(identity) = live_identity {
+            if !has_marker {
+                let nonempty: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
+                )
+                .fetch_one(&mut *tx)
+                .await?;
+                anyhow::ensure!(
+                    !nonempty,
+                    "live mode requires a fresh or already initialized live database"
+                );
+                sqlx::query("CREATE TABLE live_database_identity (identity TEXT PRIMARY KEY)")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("INSERT INTO live_database_identity VALUES (?)")
+                    .bind(identity)
+                    .execute(&mut *tx)
+                    .await?;
+            } else {
+                let stored: String =
+                    sqlx::query_scalar("SELECT identity FROM live_database_identity")
+                        .fetch_one(&mut *tx)
+                        .await?;
+                anyhow::ensure!(
+                    stored == identity,
+                    "live database belongs to a different symbol or API key"
+                );
+            }
+            sqlx::query("CREATE TABLE IF NOT EXISTS live_market_intent (symbol TEXT PRIMARY KEY, client_id TEXT NOT NULL, side TEXT NOT NULL)").execute(&mut *tx).await?;
+            sqlx::query(TRADING_CONTROLS_SCHEMA)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT OR IGNORE INTO trading_controls(environment,symbol,paused) VALUES('live',?,1)")
+                .bind(identity.split_once(':').context("invalid live database identity")?.0)
+                .execute(&mut *tx).await?;
+        } else {
+            anyhow::ensure!(!has_marker, "this database is reserved for live mode");
+        }
+        tx.commit().await?;
         database.migrate().await?;
         Ok(database)
     }
@@ -185,7 +255,9 @@ impl Database {
         sqlx::query("CREATE TABLE IF NOT EXISTS testnet_replay (symbol TEXT PRIMARY KEY, next_id INTEGER NOT NULL, quantity TEXT NOT NULL, cost TEXT NOT NULL)").execute(&self.pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS testnet_order_totals (symbol TEXT NOT NULL, order_id INTEGER NOT NULL, totals TEXT NOT NULL, PRIMARY KEY(symbol, order_id))").execute(&self.pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS exchange_summary_links (environment TEXT NOT NULL, symbol TEXT NOT NULL, order_id INTEGER NOT NULL, trade_row INTEGER NOT NULL UNIQUE REFERENCES trades(id), PRIMARY KEY(environment,symbol,order_id))").execute(&self.pool).await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS trading_controls (environment TEXT NOT NULL, symbol TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0, peak_equity REAL, equity REAL, drawdown REAL NOT NULL DEFAULT 0, drawdown_halted INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(environment,symbol))").execute(&self.pool).await?;
+        sqlx::query(TRADING_CONTROLS_SCHEMA)
+            .execute(&self.pool)
+            .await?;
         sqlx::query("PRAGMA optimize").execute(&self.pool).await?;
         Ok(())
     }
@@ -382,10 +454,10 @@ impl Database {
                 AND NOT EXISTS (
                     SELECT 1 FROM exchange_summary_links l JOIN testnet_order_totals o
                     ON l.symbol=o.symbol AND l.order_id=o.order_id
-                    WHERE ?4='testnet' AND l.environment=?4 AND l.trade_row=t.id)
+                    WHERE ?4 IN ('testnet','live') AND l.environment=?4 AND l.trade_row=t.id)
                 UNION ALL
                 SELECT pnl FROM testnet_realized_fills
-                WHERE ?4='testnet' AND symbol=?1 AND timestamp>=?2 AND timestamp<?3)",
+                WHERE ?4 IN ('testnet','live') AND symbol=?1 AND timestamp>=?2 AND timestamp<?3)",
         )
         .bind(symbol)
         .bind(utc_day_start)
@@ -452,9 +524,9 @@ impl Database {
             .bind(environment).bind(symbol).fetch_optional(&self.pool).await?)
     }
 
-    pub async fn begin_oco(&self, symbol: &str) -> Result<String> {
-        Ok(sqlx::query_scalar("INSERT INTO pending_testnet_oco(symbol, client_id) VALUES (?, 'cruxO' || lower(hex(randomblob(12)))) RETURNING client_id")
-            .bind(symbol).fetch_one(&self.pool).await?)
+    pub async fn begin_oco(&self, symbol: &str, prefix: &str) -> Result<String> {
+        Ok(sqlx::query_scalar("INSERT INTO pending_testnet_oco(symbol, client_id) VALUES (?, ? || 'O' || lower(hex(randomblob(12)))) RETURNING client_id")
+            .bind(symbol).bind(prefix).fetch_one(&self.pool).await?)
     }
 
     pub async fn pending_oco(&self, symbol: &str) -> Result<Option<String>> {

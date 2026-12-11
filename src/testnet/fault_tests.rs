@@ -270,6 +270,8 @@ fn config() -> Config {
 fn trader(rest_base: String, quantity: Decimal, entry: Option<Decimal>) -> TestnetTrader {
     TestnetTrader {
         client: TestnetClient {
+            mode: ExecutionMode::Testnet,
+            live_database: None,
             http: Client::builder().build().unwrap(),
             api_key: "fault-test-key".into(),
             secret_key: "fault-test-secret".into(),
@@ -1268,7 +1270,7 @@ async fn reset_reusing_a_trade_id_cannot_resume_from_old_checkpoint() {
     let (base, server) = spawn_mock(reset.clone()).await;
     let mut restarted = trader(base, Decimal::ZERO, None);
     let error = restarted.reconcile(&config(), &database).await.unwrap_err();
-    assert!(error.to_string().contains("Testnet history changed"));
+    assert!(error.to_string().contains("testnet history changed"));
     assert_eq!(
         database.recent_trades(10).await.unwrap().len(),
         before.len()
@@ -1448,4 +1450,106 @@ async fn unrealized_drawdown_latches_and_pause_still_allows_protected_strategy_e
         .unwrap();
     assert_eq!(exchange.market_calls.load(Ordering::SeqCst), 1);
     server.abort();
+}
+
+#[tokio::test]
+async fn live_database_defaults_to_pause_and_retains_an_ambiguous_order_intent() {
+    let directory = std::env::temp_dir().join(format!(
+        "crux-live-{}-{}",
+        std::process::id(),
+        now_ms().unwrap()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let mut config = config();
+    config.mode = ExecutionMode::Live;
+    config.database_url = format!("sqlite://{}/live.db?mode=rwc", directory.display());
+    config.live_api_key = Some("mock-live-key".into());
+    config.live_secret_key = Some("mock-live-secret".into());
+    config.live_budget = Some(100.into());
+    let database = Database::connect_for(&config).await.unwrap();
+    assert!(
+        database
+            .trading_control("live", &config.symbol)
+            .await
+            .unwrap()
+            .unwrap()
+            .paused
+    );
+    assert!(Database::connect(&config.database_url).await.is_err());
+
+    let state = buy_exchange();
+    let (base, server) = spawn_mock(state.clone()).await;
+    let mut bot = trader(base, Decimal::ZERO, None);
+    bot.client.mode = ExecutionMode::Live;
+    bot.client.live_database = Some(database.clone());
+    bot.reconcile(&config, &database).await.unwrap();
+    assert_eq!(
+        database
+            .budget(&config.symbol)
+            .await
+            .unwrap()
+            .unwrap()
+            .capital,
+        "100"
+    );
+    assert_eq!(bot.tracked_quantity, Decimal::ZERO);
+    assert!(
+        bot.client
+            .market_buy(&config.symbol, 10.into(), &bot.rules)
+            .await
+            .is_err()
+    );
+    assert_eq!(state.market_calls.load(Ordering::SeqCst), 0);
+
+    database
+        .set_paused("live", &config.symbol, false)
+        .await
+        .unwrap();
+    // The mock replies with an unrelated order ID, simulating an ambiguous
+    // response that cannot confirm the order we submitted.
+    assert!(
+        bot.client
+            .market_buy(&config.symbol, 10.into(), &bot.rules)
+            .await
+            .is_err()
+    );
+    let pending: String = sqlx::query_scalar("SELECT client_id FROM live_market_intent")
+        .fetch_one(&database.pool)
+        .await
+        .unwrap();
+    assert!(pending.starts_with("cruxLBUY"));
+    assert!(
+        bot.reconcile(&config, &database)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("remains unconfirmed")
+    );
+    assert!(
+        bot.client
+            .market_buy(&config.symbol, 10.into(), &bot.rules)
+            .await
+            .is_err()
+    );
+    assert_eq!(state.market_calls.load(Ordering::SeqCst), 1);
+
+    let reopened = Database::connect_for(&config).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT client_id FROM live_market_intent")
+            .fetch_one(&reopened.pool)
+            .await
+            .unwrap(),
+        pending
+    );
+    config.live_api_key = Some("different-key".into());
+    assert!(Database::connect_for(&config).await.is_err());
+    let old_url = format!("sqlite://{}/testnet.db?mode=rwc", directory.display());
+    let old = Database::connect(&old_url).await.unwrap();
+    config.database_url = old_url;
+    assert!(Database::connect_for(&config).await.is_err());
+    server.abort();
+    reopened.pool.close().await;
+    old.pool.close().await;
+    database.pool.close().await;
+    std::fs::remove_dir_all(directory).unwrap();
 }

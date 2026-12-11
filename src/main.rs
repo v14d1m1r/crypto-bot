@@ -62,7 +62,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         "pause" | "resume" | "control-status" | "drawdown-reset" => {
-            let database = Database::connect(&config.database_url).await?;
+            let database = Database::connect_for(&config).await?;
             let environment = config.mode.to_string();
             match command.as_str() {
                 "pause" => {
@@ -71,6 +71,16 @@ async fn main() -> Result<()> {
                         .await?
                 }
                 "resume" => {
+                    if config.mode == ExecutionMode::Live {
+                        anyhow::ensure!(
+                            config.live_trading_enabled,
+                            "live resume requires BOT_LIVE_TRADING=I_ACCEPT_REAL_ORDERS"
+                        );
+                        anyhow::ensure!(
+                            database.budget(&config.symbol).await?.is_some(),
+                            "start and verify the paused live service before resuming"
+                        );
+                    }
                     database
                         .set_paused(&environment, &config.symbol, false)
                         .await?
@@ -105,7 +115,18 @@ async fn main() -> Result<()> {
             Ok(())
         }
         "serve" => run_api(config).await,
-        "testnet-check" => testnet::TestnetTrader::validate(&config).await,
+        "testnet-check" | "live-check" => {
+            let expected = if command == "live-check" {
+                ExecutionMode::Live
+            } else {
+                ExecutionMode::Testnet
+            };
+            anyhow::ensure!(
+                config.mode == expected,
+                "command requires BOT_MODE={expected}"
+            );
+            testnet::TestnetTrader::validate(&config).await
+        }
         "testnet-buy" => testnet::TestnetTrader::manual(&config, strategy::Signal::Buy).await,
         "testnet-sell" => testnet::TestnetTrader::manual(&config, strategy::Signal::Sell).await,
         "telegram-check" => {
@@ -115,7 +136,7 @@ async fn main() -> Result<()> {
         }
         _ => {
             anyhow::bail!(
-                "unknown command '{command}'; use bot, pause, resume, control-status, drawdown-reset, backtest, backtest-compare, serve, testnet-check, testnet-buy, testnet-sell, or telegram-check"
+                "unknown command '{command}'; use bot, pause, resume, control-status, drawdown-reset, backtest, backtest-compare, serve, live-check, testnet-check, testnet-buy, testnet-sell, or telegram-check"
             )
         }
     }
@@ -124,7 +145,7 @@ async fn main() -> Result<()> {
 async fn run_bot(config: Config) -> Result<()> {
     match config.mode {
         ExecutionMode::Paper => run_paper_bot(config).await,
-        ExecutionMode::Testnet => run_testnet_bot(config).await,
+        ExecutionMode::Testnet | ExecutionMode::Live => run_spot_bot(config).await,
     }
 }
 
@@ -133,7 +154,7 @@ async fn run_paper_bot(config: Config) -> Result<()> {
         fast_ema = config.fast_ema, slow_ema = config.slow_ema,
         starting_cash = config.starting_cash, "starting Binance paper-trading bot");
 
-    let database = Database::connect(&config.database_url).await?;
+    let database = Database::connect_for(&config).await?;
     let history = binance::fetch_candles(&config, config.warmup() + 2).await?;
     let mut strategy = StrategyEngine::new(&config)?;
     strategy.seed(&history);
@@ -223,22 +244,46 @@ fn notify_paper_connection(
     }
 }
 
-async fn run_testnet_bot(config: Config) -> Result<()> {
-    info!(symbol = %config.symbol, interval = %config.interval,
+async fn run_spot_bot(config: Config) -> Result<()> {
+    let _live_lock = if config.mode == ExecutionMode::Live {
+        anyhow::ensure!(
+            config.live_trading_enabled,
+            "live bot requires BOT_LIVE_TRADING=I_ACCEPT_REAL_ORDERS"
+        );
+        let path = config.live_database_path()?;
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options
+            .open(path)
+            .context("could not open live database for exclusive bot lock")?;
+        lock.try_lock()
+            .context("another live bot owns this database")?;
+        Some(lock)
+    } else {
+        None
+    };
+    let mode = config.mode;
+    let alert_mode = mode.to_string().to_ascii_uppercase();
+    info!(%mode, symbol = %config.symbol, interval = %config.interval,
         fast_ema = config.fast_ema, slow_ema = config.slow_ema,
         max_order_quote = config.max_order_quote,
         max_daily_loss_quote = config.max_daily_loss_quote,
         max_entries_per_day = config.max_entries_per_day,
         max_consecutive_losses = config.max_consecutive_losses,
-        "starting Binance Spot Testnet bot");
-    let database = Database::connect(&config.database_url).await?;
+        "starting Binance Spot bot");
+    let database = Database::connect_for(&config).await?;
     let history = binance::fetch_candles(&config, config.warmup() + 2).await?;
     let mut strategy = StrategyEngine::new(&config)?;
     strategy.seed(&history);
     let mut trader = testnet::TestnetTrader::initialize(&config, &database).await?;
     trader
         .send_alert(&format!(
-            "CRUX TESTNET STARTED\nSymbol: {}\nInterval: {}\nEMA: {}/{}",
+            "CRUX {alert_mode} STARTED\nSymbol: {}\nInterval: {}\nEMA: {}/{}",
             config.symbol, config.interval, config.fast_ema, config.slow_ema
         ))
         .await;
@@ -252,14 +297,14 @@ async fn run_testnet_bot(config: Config) -> Result<()> {
             Ok(binance::StreamEnd::Shutdown) => break,
             Ok(binance::StreamEnd::Disconnected) => {
                 warn!("Testnet stream disconnected; reconnecting in 5 seconds");
-                trader.notify_reconnect(
-                    "CRUX TESTNET CONNECTION WARNING\nStream disconnected; reconnecting in 5 seconds.",
+                trader.notify_reconnect(format!(
+                    "CRUX {alert_mode} CONNECTION WARNING\nStream disconnected; reconnecting in 5 seconds."),
                 );
             }
             Err(error) => {
                 error!(error = %format!("{error:#}"), "Testnet stream failed; reconnecting in 5 seconds");
                 trader.notify_reconnect(format!(
-                    "CRUX TESTNET CONNECTION ERROR\n{error}\nRetrying in 5 seconds."
+                    "CRUX {alert_mode} CONNECTION ERROR\n{error}\nRetrying in 5 seconds."
                 ));
             }
         }
@@ -267,8 +312,10 @@ async fn run_testnet_bot(config: Config) -> Result<()> {
     }
     api_task.abort();
     trader.flush_alerts().await;
-    trader.send_alert("CRUX TESTNET STOPPED").await;
-    info!("Binance Spot Testnet bot stopped");
+    trader
+        .send_alert(&format!("CRUX {alert_mode} STOPPED"))
+        .await;
+    info!(%mode, "Binance Spot bot stopped");
     Ok(())
 }
 
@@ -288,6 +335,6 @@ async fn run_backtest(config: Config) -> Result<()> {
 }
 
 async fn run_api(config: Config) -> Result<()> {
-    let database = Database::connect(&config.database_url).await?;
+    let database = Database::connect_for(&config).await?;
     api::serve(database, config).await
 }

@@ -1,6 +1,6 @@
 # Rust Binance EMA paper-trading system
 
-A local BTC/USDT trading workspace with Binance candle data, a configurable EMA trend strategy, paper execution, Binance Spot Testnet execution, SQLite persistence, a historical backtester, a Rust JSON API, and a React dashboard. Production Binance trading is not implemented.
+A local BTC/USDT trading workspace with Binance candle data, a configurable EMA trend strategy, paper execution, Binance Spot Testnet execution, SQLite persistence, a historical backtester, a Rust JSON API, and a React dashboard. Binance Spot live execution is available through an explicit opt-in. See the [live mode runbook](deploy/README.md#binance-spot-live-mode).
 
 ## Architecture
 
@@ -104,7 +104,7 @@ See `.env.example` for every setting. Run only the API over existing SQLite data
 
 ## Safety boundary
 
-Production trading remains disabled. Testnet now covers signing, filters, market execution, unique client order IDs, exact account-trade fill recovery, signed user-data events, reconnect reconciliation, exchange-hosted protective orders, and persistent UTC-day entry circuit breakers. Before adding production execution, it still needs longer fault testing, operational alerting, and explicit production-only safety review. Keep withdrawal permission disabled on every production trading key.
+Testnet covers signing, filters, market execution, exact fill recovery, signed user-data events, reconnect reconciliation, exchange-hosted protection, and risk circuit breakers. Keep withdrawal permission disabled on trading keys. Use the [live mode runbook](deploy/README.md#binance-spot-live-mode) for production preflight and account isolation.
 
 This software does not make the EMA strategy profitable and is not financial advice.
 

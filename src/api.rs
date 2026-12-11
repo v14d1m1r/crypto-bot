@@ -69,7 +69,7 @@ async fn health(State(state): State<SharedState>) -> (StatusCode, Json<Value>) {
     };
     let age_ms = now.saturating_sub(latest_candle);
     let stale = state.config.candle_is_stale(latest_candle, now);
-    let testnet = state.config.mode == crate::config::ExecutionMode::Testnet;
+    let testnet = state.config.mode != crate::config::ExecutionMode::Paper;
     let risk = match state
         .database
         .risk_status(&state.config.mode.to_string(), &state.config.symbol)
@@ -95,6 +95,19 @@ async fn health(State(state): State<SharedState>) -> (StatusCode, Json<Value>) {
             Ok(Some(_)) => return unavailable("protective order awaiting confirmation"),
             Err(_) => return unavailable("protective order state unavailable"),
             Ok(None) => {}
+        }
+    }
+    if state.config.mode == crate::config::ExecutionMode::Live {
+        match sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM live_market_intent WHERE symbol=?)",
+        )
+        .bind(&state.config.symbol)
+        .fetch_one(&state.database.pool)
+        .await
+        {
+            Ok(false) => {}
+            Ok(true) => return unavailable("live market order awaiting confirmation"),
+            Err(_) => return unavailable("live market order state unavailable"),
         }
     }
     let control = match state
@@ -131,7 +144,7 @@ async fn health(State(state): State<SharedState>) -> (StatusCode, Json<Value>) {
 async fn status(State(state): State<SharedState>) -> ApiResult {
     let status = state.database.status().await.map_err(internal)?;
     let environment = state.config.mode.to_string();
-    let budget = if environment == "testnet" {
+    let budget = if environment != "paper" {
         state
             .database
             .budget(&state.config.symbol)
@@ -192,7 +205,7 @@ async fn fills(State(state): State<SharedState>) -> ApiResult {
 }
 
 async fn equity(State(state): State<SharedState>) -> ApiResult {
-    if state.config.mode == crate::config::ExecutionMode::Testnet
+    if state.config.mode != crate::config::ExecutionMode::Paper
         && state
             .database
             .budget(&state.config.symbol)
@@ -375,7 +388,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let id = database.begin_oco("BTCUSDT").await.unwrap();
+        let id = database.begin_oco("BTCUSDT", "crux").await.unwrap();
         let (code, body) = health(State(state.clone())).await;
         assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body.0["reason"], "protective order awaiting confirmation");

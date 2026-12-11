@@ -46,6 +46,8 @@ async fn load_totals(db: &mut SqliteConnection, symbol: &str, id: i64) -> Result
 
 async fn save_summary(
     db: &mut SqliteConnection,
+    environment: &str,
+    prefix: &str,
     symbol: &str,
     order: &OrderResponse,
     totals: &Totals,
@@ -55,18 +57,24 @@ async fn save_summary(
     let price = decimal_f64(totals.quote / totals.base)?;
     let fee = decimal_f64(totals.fee)?;
     let pnl = decimal_f64(totals.pnl)?;
-    let inserted = sqlx::query("INSERT OR IGNORE INTO exchange_trade_records(environment,symbol,exchange_order_id) VALUES('testnet',?,?)")
-        .bind(symbol).bind(order.order_id).execute(&mut *db).await?.rows_affected() == 1;
-    let link: Option<i64> = sqlx::query_scalar("SELECT trade_row FROM exchange_summary_links WHERE environment='testnet' AND symbol=? AND order_id=?")
-        .bind(symbol).bind(order.order_id).fetch_optional(&mut *db).await?;
+    let inserted = sqlx::query("INSERT OR IGNORE INTO exchange_trade_records(environment,symbol,exchange_order_id) VALUES(?,?,?)")
+        .bind(environment).bind(symbol).bind(order.order_id).execute(&mut *db).await?.rows_affected() == 1;
+    let link: Option<i64> = sqlx::query_scalar("SELECT trade_row FROM exchange_summary_links WHERE environment=? AND symbol=? AND order_id=?")
+        .bind(environment).bind(symbol).bind(order.order_id).fetch_optional(&mut *db).await?;
     let row = if inserted {
-        let reason = reason.unwrap_or(if order.client_order_id.starts_with("cruxT") {
-            "exchange take profit"
-        } else if order.order_list_id >= 0 {
-            "exchange stop loss"
-        } else {
-            "recovered exchange execution"
-        });
+        let reason = reason.unwrap_or(
+            if order
+                .client_order_id
+                .strip_prefix(prefix)
+                .is_some_and(|id| id.starts_with('T'))
+            {
+                "exchange take profit"
+            } else if order.order_list_id >= 0 {
+                "exchange stop loss"
+            } else {
+                "recovered exchange execution"
+            },
+        );
         sqlx::query("INSERT INTO trades(timestamp,symbol,side,price,quantity,fee,realized_pnl,reason) VALUES(?,?,?,?,?,?,?,?)")
             .bind(totals.timestamp).bind(symbol).bind(&order.side).bind(price).bind(qty).bind(fee).bind(pnl).bind(reason)
             .execute(&mut *db).await?.last_insert_rowid()
@@ -100,7 +108,8 @@ async fn save_summary(
         }
     };
     if link.is_none() {
-        sqlx::query("INSERT INTO exchange_summary_links VALUES('testnet',?,?,?)")
+        sqlx::query("INSERT INTO exchange_summary_links VALUES(?,?,?,?)")
+            .bind(environment)
             .bind(symbol)
             .bind(order.order_id)
             .bind(row)
@@ -133,6 +142,7 @@ impl TestnetTrader {
         orders: &mut Vec<OrderResponse>,
         direct: Option<(i64, &str)>,
     ) -> Result<()> {
+        let environment = self.client.environment();
         let checkpoint: Option<(i64, String, String)> =
             sqlx::query_as("SELECT next_id,quantity,cost FROM testnet_replay WHERE symbol=?")
                 .bind(symbol)
@@ -142,8 +152,8 @@ impl TestnetTrader {
             // Trade IDs can restart or be reused after a Testnet reset. Verify
             // the last committed fill's identity before trusting the saved cursor.
             let anchor: Option<(i64,i64,i64)> = sqlx::query_as(
-                "SELECT trade_id,exchange_order_id,timestamp FROM exchange_fills WHERE environment='testnet' AND symbol=? ORDER BY trade_id DESC LIMIT 1")
-                .bind(symbol).fetch_optional(&database.pool).await?;
+                "SELECT trade_id,exchange_order_id,timestamp FROM exchange_fills WHERE environment=? AND symbol=? ORDER BY trade_id DESC LIMIT 1")
+                .bind(environment).bind(symbol).fetch_optional(&database.pool).await?;
             if let Some((id, order, time)) = anchor {
                 let rows: Vec<AccountTrade> = self
                     .client
@@ -161,15 +171,15 @@ impl TestnetTrader {
                     rows.first().is_some_and(|fill| fill.id == id
                         && fill.order_id == order
                         && fill.time == time),
-                    "Testnet history changed: saved fill {id} for order {order} is missing or was reused; preserve this run and start a fresh Testnet database after confirming the reset"
+                    "{environment} history changed: saved fill {id} for order {order} is missing or was reused; preserve the database and investigate"
                 );
             }
         }
         let start = checkpoint.as_ref().map_or(0, |row| row.0);
         let fills = self.client.account_trades_since(symbol, start).await?;
         if checkpoint.is_none() {
-            let legacy: Vec<(i64,i64,i64)> = sqlx::query_as("SELECT trade_id,exchange_order_id,timestamp FROM exchange_fills WHERE environment='testnet' AND symbol=?")
-                .bind(symbol).fetch_all(&database.pool).await?;
+            let legacy: Vec<(i64,i64,i64)> = sqlx::query_as("SELECT trade_id,exchange_order_id,timestamp FROM exchange_fills WHERE environment=? AND symbol=?")
+                .bind(environment).bind(symbol).fetch_all(&database.pool).await?;
             for (id, order, time) in legacy {
                 anyhow::ensure!(
                     fills
@@ -197,18 +207,18 @@ impl TestnetTrader {
         }
         for order in orders
             .iter_mut()
-            .filter(|order| !order.client_order_id.starts_with("crux"))
+            .filter(|order| !self.client.owns_order(&order.client_order_id))
         {
-            let known: Option<String> = sqlx::query_scalar("SELECT client_order_id FROM exchange_orders WHERE environment='testnet' AND symbol=? AND exchange_order_id=?")
-                .bind(symbol).bind(order.order_id).fetch_optional(&database.pool).await?;
-            if let Some(id) = known.filter(|id| id.starts_with("crux")) {
+            let known: Option<String> = sqlx::query_scalar("SELECT client_order_id FROM exchange_orders WHERE environment=? AND symbol=? AND exchange_order_id=?")
+                .bind(environment).bind(symbol).bind(order.order_id).fetch_optional(&database.pool).await?;
+            if let Some(id) = known.filter(|id| self.client.owns_order(id)) {
                 order.client_order_id = id;
                 by_id.insert(order.order_id, order.clone());
             }
         }
         let owned = fills
             .iter()
-            .filter(|f| by_id[&f.order_id].client_order_id.starts_with("crux"));
+            .filter(|f| self.client.owns_order(&by_id[&f.order_id].client_order_id));
         let (mut quantity, mut cost) = match &checkpoint {
             Some((_, q, c)) => (Decimal::from_str(q)?, Decimal::from_str(c)?),
             None if direct.is_none() && owned.clone().next().is_some_and(|fill| fill.is_buyer) => {
@@ -298,8 +308,8 @@ impl TestnetTrader {
             if total.timestamp == 0 || !fill.is_buyer {
                 total.timestamp = fill.time;
             }
-            sqlx::query("INSERT INTO exchange_fills(environment,symbol,trade_id,exchange_order_id,price,quantity,quote_quantity,commission,commission_asset,timestamp) VALUES('testnet',?,?,?,?,?,?,?,?,?) ON CONFLICT(environment,symbol,trade_id) DO NOTHING")
-                .bind(symbol).bind(fill.id).bind(fill.order_id).bind(decimal_f64(price)?).bind(decimal_f64(qty)?).bind(decimal_f64(quote)?).bind(decimal_f64(commission)?).bind(&fill.commission_asset).bind(fill.time).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO exchange_fills(environment,symbol,trade_id,exchange_order_id,price,quantity,quote_quantity,commission,commission_asset,timestamp) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(environment,symbol,trade_id) DO NOTHING")
+                .bind(environment).bind(symbol).bind(fill.id).bind(fill.order_id).bind(decimal_f64(price)?).bind(decimal_f64(qty)?).bind(decimal_f64(quote)?).bind(decimal_f64(commission)?).bind(&fill.commission_asset).bind(fill.time).execute(&mut *tx).await?;
             sqlx::query("INSERT OR IGNORE INTO testnet_budget_flows VALUES(?,?,?,?,?)")
                 .bind(symbol)
                 .bind(fill.id)
@@ -311,12 +321,14 @@ impl TestnetTrader {
         }
         for order in by_id
             .values()
-            .filter(|order| order.client_order_id.starts_with("crux"))
+            .filter(|order| self.client.owns_order(&order.client_order_id))
         {
             if let Some(totals) = changed.get(&order.order_id) {
                 totals.verify(order)?;
                 save_summary(
                     &mut tx,
+                    environment,
+                    self.client.order_prefix(),
                     symbol,
                     order,
                     totals,
@@ -344,8 +356,8 @@ impl TestnetTrader {
             .into_iter()
             .filter(|_| checkpoint.is_some() || direct.is_some())
         {
-            self.alerts.notify(format!("CRUX TESTNET {}\n{} order {}\nExecuted: {} at {}\nFee (quote equivalent): {}\nRealized PnL: {}",
-                by_id[&id].side,symbol,id,totals.base,totals.quote/totals.base,totals.fee,totals.pnl));
+            self.alerts.notify(format!("CRUX {} {}\n{} order {}\nExecuted: {} at {}\nFee (quote equivalent): {}\nRealized PnL: {}",
+                self.client.alert_mode(),by_id[&id].side,symbol,id,totals.base,totals.quote/totals.base,totals.fee,totals.pnl));
         }
         self.tracked_quantity = quantity;
         self.entry_price = if quantity.is_zero() {

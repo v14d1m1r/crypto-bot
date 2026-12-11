@@ -120,17 +120,46 @@ sudo -u crypto-bot ls -la /var/backups/crypto-bot
 
 The daily timer retains 14 days of database backups and validates each backup with `PRAGMA quick_check`. Also enable Linode instance backups as a second layer.
 
-Practice a restore while the bot is stopped:
+Rehearse a restore into a separate SQLite file while the bot is running. Check the backup journal for a fresh `Created` line before continuing:
 
 ```bash
-sudo systemctl stop crypto-bot.service
-sudo cp /var/backups/crypto-bot/crypto_bot_testnet-YYYYMMDDTHHMMSSZ.db /var/lib/crypto-bot/crypto_bot_testnet.db
-sudo chown crypto-bot:crypto-bot /var/lib/crypto-bot/crypto_bot_testnet.db
-sudo chmod 0600 /var/lib/crypto-bot/crypto_bot_testnet.db
-sudo systemctl start crypto-bot.service
+sudo systemctl start crypto-bot-backup.service
+sudo journalctl -u crypto-bot-backup.service -n 8 --no-pager
 ```
 
-Use the exact backup filename; do not paste the placeholder literally.
+Run the following on the server. Timestamped backup filenames sort oldest to newest, so the last match is the most recent.
+
+```bash
+sudo -u crypto-bot bash -e <<'BASH'
+shopt -s nullglob
+backups=(/var/backups/crypto-bot/crypto_bot_testnet-*.db)
+if (( ${#backups[@]} == 0 )); then
+    echo "No Testnet backups found" >&2
+    exit 1
+fi
+backup=${backups[-1]}
+restore_dir=$(mktemp -d /tmp/crux-restore.XXXXXXXX)
+restored="$restore_dir/crypto_bot_testnet.db"
+install -m 0600 -- "$backup" "$restored"
+printf 'Backup: %s\nRestored copy: %s\n' "$backup" "$restored"
+integrity=$(sqlite3 -readonly -bail "$restored" 'PRAGMA integrity_check;')
+printf 'SQLite integrity: %s\n' "$integrity"
+[[ "$integrity" == ok ]]
+sqlite3 -readonly -bail -header -column "$restored" <<'SQL'
+SELECT cash, equity, position_quantity,
+       datetime(updated_at / 1000, 'unixepoch') AS snapshot_utc
+FROM bot_state;
+SELECT symbol, capital, datetime(started_at / 1000, 'unixepoch') AS budget_started_utc
+FROM testnet_budget;
+SELECT environment, symbol, paused, peak_equity, equity,
+       round(drawdown * 100, 4) AS drawdown_pct, drawdown_halted
+FROM trading_controls;
+SELECT side, count(*) AS trade_summaries FROM trades GROUP BY side;
+SQL
+BASH
+```
+
+Look for `SQLite integrity: ok` and confirm the position, budget, controls and trade history are present as of the backup time. A blank `position_quantity` means the bot was flat. The rehearsal copy stays in the printed temporary directory for inspection. Testnet can keep trading while the rehearsal runs, so compare the restored state against the backup time.
 
 ## Updating
 
@@ -276,3 +305,15 @@ After reviewing the loss, `bot_control drawdown-reset` sets the peak to the late
 `/api/status` includes `control` with the peak, equity, drawdown fraction, pause and drawdown halt. `/api/health` reports `ready_for_entries=false` for a pause, drawdown halt, missing Testnet control or stale equity sample. A paused healthy process can still report `ok=true`. SQLite backups include these controls.
 
 After deploying to Testnet, run `pause`, verify the health response, restart the service, and verify that the pause persists. Observe a protected position exit while paused. Resume afterward and retain the database and logs from the exercise.
+
+## Binance Spot live mode
+
+Use a dedicated Binance Spot account or sub-account and a separate service configuration. Set `BOT_MODE=live`, `BINANCE_LIVE_API_KEY`, `BINANCE_LIVE_SECRET_KEY`, `BOT_LIVE_BUDGET` (in the symbol's quote currency), and `LIVE_DATABASE_URL=sqlite:///absolute/path/crypto_bot_live.db?mode=rwc`. Use a new private database file on the service host and a different loopback API port if running alongside Testnet. Configure the order cap, realized loss, drawdown and entry limits explicitly for the allocation. Use one bot instance and one database for the account. The file is tied to the configured symbol and API key fingerprint, so handle key rotation as an operator migration with the bot stopped and the account reconciled.
+
+Run `crypto-bot live-check` with the live environment. It reads the account and symbol filters and sends Binance's test order request, which validates parameters and permissions without executing a trade. Use a Spot-trading key restricted to the server IP with withdrawals disabled. Review the account, limits, and live backup path before enabling execution.
+
+To start the live service, set `BOT_LIVE_TRADING=I_ACCEPT_REAL_ORDERS`. A fresh database starts with entries paused. Verify the budget and account reconciliation, health, and controls before issuing `resume` with the live service environment. An existing database retains the operator pause and drawdown halt across restarts. The allocation sizes entries, while available exchange balance provides a second limit. Pausing preserves recovery and protective exits, including an emergency sell if protection is definitively rejected.
+
+The live bot saves market order and protective order identifiers before submission. If an order remains unconfirmed, keep the database and reconcile the identifier against Binance before intervening. A fresh database is refused when bot orders from an earlier live run are present. Use a verified backup when recovering an existing run.
+
+The Testnet backup unit targets the Testnet database. Configure and rehearse a separate online SQLite backup for the live database before resuming entries. Check the effective live commissions, including fees paid in a third asset, when evaluating results. The ledger preserves fees in their native asset and currently converts only base and quote commissions into quote P&L.

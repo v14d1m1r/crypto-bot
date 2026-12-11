@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 pub enum ExecutionMode {
     Paper,
     Testnet,
+    Live,
 }
 
 impl std::fmt::Display for ExecutionMode {
@@ -13,6 +14,7 @@ impl std::fmt::Display for ExecutionMode {
         formatter.write_str(match self {
             Self::Paper => "paper",
             Self::Testnet => "testnet",
+            Self::Live => "live",
         })
     }
 }
@@ -27,6 +29,10 @@ pub struct Config {
     pub fast_ema: usize,
     pub slow_ema: usize,
     pub starting_cash: f64,
+    pub live_budget: Option<rust_decimal::Decimal>,
+    pub live_api_key: Option<String>,
+    pub live_secret_key: Option<String>,
+    pub live_trading_enabled: bool,
     pub testnet_budget: Option<f64>,
     pub position_fraction: f64,
     pub fee_rate: f64,
@@ -60,9 +66,15 @@ impl Config {
         {
             "paper" => ExecutionMode::Paper,
             "testnet" => ExecutionMode::Testnet,
-            value => bail!("unsupported BOT_MODE '{value}'; use paper or testnet"),
+            "live" => ExecutionMode::Live,
+            value => bail!("unsupported BOT_MODE '{value}'; use paper, testnet or live"),
         };
         let (default_rest, default_ws, default_database) = match mode {
+            ExecutionMode::Live => (
+                "https://api.binance.com",
+                "wss://stream.binance.com:9443/ws",
+                "",
+            ),
             ExecutionMode::Paper => (
                 "https://api.binance.com",
                 "wss://stream.binance.com:9443/ws",
@@ -89,6 +101,13 @@ impl Config {
             fast_ema: env_value("BOT_FAST_EMA", 20)?,
             slow_ema: env_value("BOT_SLOW_EMA", 50)?,
             starting_cash: env_value("BOT_STARTING_CASH", 10_000.0)?,
+            live_budget: optional_secret("BOT_LIVE_BUDGET")?
+                .map(|s| s.parse().context("invalid BOT_LIVE_BUDGET"))
+                .transpose()?,
+            live_api_key: optional_secret("BINANCE_LIVE_API_KEY")?,
+            live_secret_key: optional_secret("BINANCE_LIVE_SECRET_KEY")?,
+            live_trading_enabled: env::var("BOT_LIVE_TRADING").as_deref()
+                == Ok("I_ACCEPT_REAL_ORDERS"),
             testnet_budget: env::var("BOT_TESTNET_BUDGET")
                 .ok()
                 .map(|value| value.parse::<f64>().context("invalid BOT_TESTNET_BUDGET"))
@@ -102,6 +121,7 @@ impl Config {
             database_url: match mode {
                 ExecutionMode::Paper => env::var("DATABASE_URL"),
                 ExecutionMode::Testnet => env::var("TESTNET_DATABASE_URL"),
+                ExecutionMode::Live => env::var("LIVE_DATABASE_URL"),
             }
             .unwrap_or_else(|_| default_database.into()),
             api_address: env::var("BOT_API_ADDRESS").unwrap_or_else(|_| "127.0.0.1:3001".into()),
@@ -192,28 +212,89 @@ impl Config {
         {
             bail!("TELEGRAM_API_BASE must use HTTPS (or loopback HTTP for tests)");
         }
+        if self.mode == ExecutionMode::Live {
+            self.credentials()?;
+            require_live_budget(self.live_budget)?;
+            self.live_database_path()?;
+            let address: std::net::SocketAddr = self
+                .api_address
+                .parse()
+                .context("live API address must use a loopback IP and port")?;
+            if !address.ip().is_loopback() {
+                bail!("live API address must be loopback");
+            }
+        }
         if self.mode == ExecutionMode::Testnet {
-            if !self.rest_base.starts_with("https://testnet.binance.vision")
-                && !self
-                    .rest_base
-                    .starts_with("https://api1.testnet.binance.vision")
-            {
+            if !testnet_endpoint(
+                &self.rest_base,
+                "https",
+                &["testnet.binance.vision", "api1.testnet.binance.vision"],
+            ) {
                 bail!("testnet mode refuses a non-Testnet REST endpoint");
             }
-            if !self
-                .ws_base
-                .starts_with("wss://stream.testnet.binance.vision")
-            {
+            if !testnet_endpoint(&self.ws_base, "wss", &["stream.testnet.binance.vision"]) {
                 bail!("testnet mode refuses a non-Testnet market-stream endpoint");
             }
-            if !self
-                .testnet_ws_api_base
-                .starts_with("wss://ws-api.testnet.binance.vision")
-            {
+            if !testnet_endpoint(
+                &self.testnet_ws_api_base,
+                "wss",
+                &["ws-api.testnet.binance.vision"],
+            ) {
                 bail!("testnet mode refuses a non-Testnet user-data endpoint");
             }
         }
         Ok(())
+    }
+
+    pub fn budget_capital(&self) -> Result<Option<rust_decimal::Decimal>> {
+        if self.mode == ExecutionMode::Live {
+            return require_live_budget(self.live_budget).map(Some);
+        }
+        self.testnet_budget
+            .map(|v| rust_decimal::Decimal::from_f64_retain(v).context("invalid Testnet budget"))
+            .transpose()
+    }
+
+    pub fn budget_variable(&self) -> &'static str {
+        if self.mode == ExecutionMode::Live {
+            "BOT_LIVE_BUDGET"
+        } else {
+            "BOT_TESTNET_BUDGET"
+        }
+    }
+
+    pub fn live_database_path(&self) -> Result<&std::path::Path> {
+        let path = self
+            .database_url
+            .strip_prefix("sqlite://")
+            .and_then(|s| s.strip_suffix("?mode=rwc"))
+            .context("LIVE_DATABASE_URL must use sqlite:///absolute/path.db?mode=rwc")?;
+        if path.contains(['?', '#', '%']) || !std::path::Path::new(path).is_absolute() {
+            bail!("LIVE_DATABASE_URL must use an absolute SQLite file path");
+        }
+        Ok(std::path::Path::new(path))
+    }
+
+    pub fn user_stream_endpoint(&self) -> &str {
+        if self.mode == ExecutionMode::Live {
+            "wss://ws-api.binance.com:443/ws-api/v3"
+        } else {
+            &self.testnet_ws_api_base
+        }
+    }
+
+    pub fn credentials(&self) -> Result<(&str, &str)> {
+        if self.mode == ExecutionMode::Live {
+            return Ok((
+                self.live_api_key
+                    .as_deref()
+                    .context("BINANCE_LIVE_API_KEY is required")?,
+                self.live_secret_key
+                    .as_deref()
+                    .context("BINANCE_LIVE_SECRET_KEY is required")?,
+            ));
+        }
+        self.testnet_credentials()
     }
 
     pub fn testnet_credentials(&self) -> Result<(&str, &str)> {
@@ -242,6 +323,10 @@ impl Config {
             fast_ema: 20,
             slow_ema: 50,
             starting_cash: 10_000.0,
+            live_budget: None,
+            live_api_key: None,
+            live_secret_key: None,
+            live_trading_enabled: false,
             testnet_budget: None,
             position_fraction: 0.25,
             fee_rate: 0.001,
@@ -302,10 +387,28 @@ fn interval_seconds(interval: &str) -> Result<i64> {
 
 fn endpoint_env(mode: ExecutionMode, kind: &str, default: &str) -> String {
     let name = match mode {
+        ExecutionMode::Live => return default.into(),
         ExecutionMode::Paper => format!("BINANCE_{kind}_BASE"),
         ExecutionMode::Testnet => format!("BINANCE_TESTNET_{kind}_BASE"),
     };
     env::var(name).unwrap_or_else(|_| default.into())
+}
+
+fn testnet_endpoint(value: &str, scheme: &str, hosts: &[&str]) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        url.scheme() == scheme
+            && url.host_str().is_some_and(|host| hosts.contains(&host))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+fn require_live_budget(budget: Option<rust_decimal::Decimal>) -> Result<rust_decimal::Decimal> {
+    budget
+        .filter(|v| *v > rust_decimal::Decimal::ZERO)
+        .context("BOT_LIVE_BUDGET must be explicitly set to a positive quote amount")
 }
 
 fn optional_secret(name: &str) -> Result<Option<String>> {

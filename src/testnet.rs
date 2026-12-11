@@ -18,7 +18,7 @@ use url::form_urlencoded::Serializer;
 use crate::{
     alerts::TelegramAlerter,
     binance::{self, Candle, StreamEnd},
-    config::Config,
+    config::{Config, ExecutionMode},
     database::{Database, RiskLimits, RiskStatusRow},
     strategy::{Signal, StrategyEngine},
     trader::TraderState,
@@ -199,6 +199,8 @@ struct BinanceError {
 
 #[derive(Clone)]
 pub struct TestnetClient {
+    mode: ExecutionMode,
+    live_database: Option<Database>,
     http: Client,
     api_key: String,
     secret_key: String,
@@ -240,8 +242,9 @@ impl AccountSnapshot {
 
 impl TestnetClient {
     pub async fn connect(config: &Config) -> Result<Self> {
-        let (api_key, secret_key) = config.testnet_credentials()?;
+        let (api_key, secret_key) = config.credentials()?;
         let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(10))
             .build()?;
         let rest_base = config.rest_base.trim_end_matches('/').to_owned();
@@ -255,12 +258,43 @@ impl TestnetClient {
             .context("invalid Binance Testnet server-time response")?;
         let local_time = now_ms()?;
         Ok(Self {
+            mode: config.mode,
+            live_database: None,
             http,
             api_key: api_key.into(),
             secret_key: secret_key.into(),
             rest_base,
             time_offset_ms: server.server_time - local_time,
         })
+    }
+
+    fn order_prefix(&self) -> &'static str {
+        if self.mode == ExecutionMode::Live {
+            "cruxL"
+        } else {
+            "crux"
+        }
+    }
+
+    fn owns_order(&self, id: &str) -> bool {
+        id.starts_with(self.order_prefix())
+            && (self.mode == ExecutionMode::Live || !id.starts_with("cruxL"))
+    }
+
+    fn alert_mode(&self) -> &'static str {
+        if self.mode == ExecutionMode::Live {
+            "LIVE"
+        } else {
+            "TESTNET"
+        }
+    }
+
+    fn environment(&self) -> &'static str {
+        if self.mode == ExecutionMode::Live {
+            "live"
+        } else {
+            "testnet"
+        }
     }
 
     pub async fn symbol_rules(&self, symbol: &str) -> Result<SymbolRules> {
@@ -414,11 +448,26 @@ impl TestnetClient {
         quantity_name: &str,
         quantity: String,
     ) -> Result<OrderResponse> {
-        let client_id = format!(
-            "crux{}{}",
-            side.chars().next().unwrap_or('X'),
-            self.timestamp()?
-        );
+        let client_id = if self.mode == ExecutionMode::Live {
+            let db = self
+                .live_database
+                .as_ref()
+                .context("live execution is not initialized")?;
+            let control = if side == "BUY" {
+                "SELECT ?, ? || lower(hex(randomblob(12))), ? WHERE EXISTS(SELECT 1 FROM trading_controls WHERE environment='live' AND symbol=? AND paused=0 AND drawdown_halted=0 AND equity IS NOT NULL)"
+            } else {
+                "SELECT ?, ? || lower(hex(randomblob(12))), ? WHERE ? IS NOT NULL"
+            };
+            sqlx::query_scalar::<_,String>(&format!("INSERT INTO live_market_intent(symbol,client_id,side) {control} RETURNING client_id"))
+                .bind(symbol).bind(format!("{}{side}",self.order_prefix())).bind(side).bind(symbol)
+                .fetch_optional(&db.pool).await?.context("live entry blocked by trading controls")?
+        } else {
+            format!(
+                "crux{}{}",
+                side.chars().next().unwrap_or('X'),
+                self.timestamp()?
+            )
+        };
         let params = vec![
             ("symbol", symbol.into()),
             ("side", side.into()),
@@ -449,7 +498,8 @@ impl TestnetClient {
         anyhow::ensure!(
             response.symbol == symbol
                 && response.side == side
-                && response.client_order_id.starts_with("crux"),
+                && self.owns_order(&response.client_order_id)
+                && (self.mode != ExecutionMode::Live || response.client_order_id == client_id),
             "market order {} still unresolved; reconnect to reconcile fills",
             response.order_id
         );
@@ -548,7 +598,7 @@ impl TestnetClient {
                         .context("invalid take profit")?),
         );
         let suffix = client_id
-            .strip_prefix("cruxO")
+            .strip_prefix(&format!("{}O", self.order_prefix()))
             .context("invalid OCO client ID")?;
         let response = self
             .signed_response(
@@ -561,10 +611,16 @@ impl TestnetClient {
                     ("listClientOrderId", client_id.into()),
                     ("aboveType", "TAKE_PROFIT".into()),
                     ("aboveStopPrice", take.normalize().to_string()),
-                    ("aboveClientOrderId", format!("cruxT{suffix}")),
+                    (
+                        "aboveClientOrderId",
+                        format!("{}T{suffix}", self.order_prefix()),
+                    ),
                     ("belowType", "STOP_LOSS".into()),
                     ("belowStopPrice", stop.normalize().to_string()),
-                    ("belowClientOrderId", format!("cruxS{suffix}")),
+                    (
+                        "belowClientOrderId",
+                        format!("{}S{suffix}", self.order_prefix()),
+                    ),
                     ("newOrderRespType", "RESULT".into()),
                 ],
             )
@@ -652,7 +708,8 @@ impl TestnetClient {
             .request(method, url)
             .header("X-MBX-APIKEY", &self.api_key)
             .send()
-            .await?)
+            .await
+            .map_err(reqwest::Error::without_url)?)
     }
 
     fn timestamp(&self) -> Result<i64> {
@@ -743,14 +800,14 @@ impl TestnetTrader {
     ) -> Result<RiskStatusRow> {
         let mut risk = database
             .evaluate_risk(
-                "testnet",
+                self.client.environment(),
                 &config.symbol,
                 timestamp,
                 Self::risk_limits(config),
             )
             .await?;
         let control = database
-            .trading_control("testnet", &config.symbol)
+            .trading_control(self.client.environment(), &config.symbol)
             .await?
             .context("equity control unavailable")?;
         if let Some(reason) = control.entry_block() {
@@ -764,12 +821,13 @@ impl TestnetTrader {
                 daily_realized_pnl = risk.daily_realized_pnl,
                 entries_today = risk.entries_today,
                 consecutive_losses = risk.consecutive_losses,
-                "Testnet risk circuit breaker is active; new buys are disabled"
+                "Spot risk circuit breaker is active; new buys are disabled"
             );
             let key = (risk.utc_day_start, reason.to_owned());
             if self.last_risk_alert.as_ref() != Some(&key) {
                 self.alerts.notify(format!(
-                    "CRUX TESTNET RISK HALT\n{}\nDaily PnL: {:.8}\nEntries: {}\nConsecutive losses: {}",
+                    "CRUX {} RISK HALT\n{}\nDaily PnL: {:.8}\nEntries: {}\nConsecutive losses: {}",
+                    self.client.alert_mode(),
                     reason,
                     risk.daily_realized_pnl,
                     risk.entries_today,
@@ -784,7 +842,14 @@ impl TestnetTrader {
     }
 
     pub async fn initialize(config: &Config, database: &Database) -> Result<Self> {
-        let client = TestnetClient::connect(config).await?;
+        let mut client = TestnetClient::connect(config).await?;
+        if config.mode == ExecutionMode::Live {
+            anyhow::ensure!(
+                config.live_trading_enabled,
+                "live trading has not been explicitly enabled"
+            );
+            client.live_database = Some(database.clone());
+        }
         let rules = client.symbol_rules(&config.symbol).await?;
         let saved = database.load_trader_state().await?;
         let saved_quantity = saved
@@ -850,15 +915,13 @@ impl TestnetTrader {
         event: Option<&UserEvent>,
     ) -> Result<ProtectionState> {
         if let Some(budget) = database.budget(&config.symbol).await? {
-            let configured = config
-                .testnet_budget
-                .and_then(Decimal::from_f64_retain)
-                .context(
-                    "restore BOT_TESTNET_BUDGET: this database already has a persistent budget",
-                )?;
+            let setting = config.budget_variable();
+            let configured = config.budget_capital()?.with_context(|| {
+                format!("restore {setting}: this database already has a persistent budget")
+            })?;
             if configured != Decimal::from_str(&budget.capital)? {
                 bail!(
-                    "restore BOT_TESTNET_BUDGET={}: changing the setting cannot reset an existing budget",
+                    "restore {setting}={}: changing the setting cannot reset an existing budget",
                     budget.capital
                 );
             }
@@ -884,20 +947,45 @@ impl TestnetTrader {
             None
         };
         let mut recent_orders = self.client.recent_orders(&config.symbol).await?;
+        let market_intent: Option<(String, String)> = if config.mode == ExecutionMode::Live {
+            sqlx::query_as("SELECT client_id,side FROM live_market_intent WHERE symbol=?")
+                .bind(&config.symbol)
+                .fetch_optional(&database.pool)
+                .await?
+        } else {
+            None
+        };
+        if let Some((id, side)) = &market_intent {
+            let order = self
+                .client
+                .query_order(&config.symbol, id)
+                .await
+                .with_context(|| {
+                    format!("live market order {id} remains unconfirmed; trading suspended")
+                })?;
+            anyhow::ensure!(
+                order.symbol == config.symbol
+                    && order.side == *side
+                    && order.client_order_id == *id,
+                "live market order identity mismatch"
+            );
+            recent_orders.retain(|item| item.order_id != order.order_id);
+            recent_orders.push(order);
+        }
         if let Some(event) = event {
             let mut order = self
                 .client
                 .query_order_by_id(&config.symbol, event.order_id)
                 .await?;
-            if !order.client_order_id.starts_with("crux")
-                && event.original_client_id.starts_with("crux")
+            if !self.client.owns_order(&order.client_order_id)
+                && self.client.owns_order(&event.original_client_id)
             {
                 order.client_order_id.clone_from(&event.original_client_id);
             }
             anyhow::ensure!(
                 order.symbol == config.symbol
                     && order.order_id == event.order_id
-                    && order.client_order_id.starts_with("crux")
+                    && self.client.owns_order(&order.client_order_id)
                     && order.side == event.side
                     && Decimal::from_str(&order.executed_qty)?
                         >= Decimal::from_str(&event.cumulative_quantity)?
@@ -944,10 +1032,10 @@ impl TestnetTrader {
             .await
             .context("could not verify account after fill replay")?;
         for order in &recent_orders {
-            if order.client_order_id.starts_with("crux") {
+            if self.client.owns_order(&order.client_order_id) {
                 database
                     .record_exchange_order(
-                        "testnet",
+                        self.client.environment(),
                         &config.symbol,
                         order.order_id,
                         &order.client_order_id,
@@ -960,15 +1048,37 @@ impl TestnetTrader {
                     .await?;
             }
         }
+        if let Some((id, _)) = market_intent {
+            self.finish_live_market(database, &config.symbol, &id)
+                .await?;
+        }
         let open = self.client.open_orders(&config.symbol).await?;
+        if config.mode == ExecutionMode::Live {
+            anyhow::ensure!(
+                !open
+                    .iter()
+                    .any(|o| !self.client.owns_order(&o.client_order_id)),
+                "live account has open orders from outside this bot for the configured symbol"
+            );
+            if database.budget(&config.symbol).await?.is_none() {
+                anyhow::ensure!(
+                    open.is_empty()
+                        && self.tracked_quantity.is_zero()
+                        && !recent_orders
+                            .iter()
+                            .any(|o| self.client.owns_order(&o.client_order_id)),
+                    "fresh live database requires a clean bot order history"
+                );
+            }
+        }
         let standalone = open.iter().chain(recent_orders.iter()).find(|order| {
-            order.client_order_id.starts_with("crux")
+            self.client.owns_order(&order.client_order_id)
                 && order.order_list_id < 0
                 && !terminal_order(&order.status)
         });
-        let protective = open
-            .iter()
-            .find(|order| order.client_order_id.starts_with("crux") && order.order_list_id >= 0);
+        let protective = open.iter().find(|order| {
+            self.client.owns_order(&order.client_order_id) && order.order_list_id >= 0
+        });
         self.protective_list_id = protective.map(|order| order.order_list_id);
 
         if let Some((id, list)) = pending {
@@ -1000,6 +1110,10 @@ impl TestnetTrader {
             self.protective_list_id = None;
         }
         if previous_quantity != self.tracked_quantity {
+            anyhow::ensure!(
+                config.mode != ExecutionMode::Live,
+                "live exchange balance below tracked position; trading suspended"
+            );
             // Old Testnet databases can contain a pre-reset position with no
             // surviving fills. Only adjust that unverified opening snapshot.
             let corrected = sqlx::query(
@@ -1018,12 +1132,14 @@ impl TestnetTrader {
                 "adjusted legacy opening position to Testnet balance");
         }
         let price = self.client.current_price(&config.symbol).await?;
-        if let Some(capital) = config.testnet_budget {
-            let capital = Decimal::from_f64_retain(capital).context("invalid Testnet budget")?;
+        if let Some(capital) = config.budget_capital()? {
             if database.budget(&config.symbol).await?.is_none()
                 && capital - self.tracked_quantity * price > account.free(&self.rules.quote_asset)
             {
-                bail!("Testnet account has insufficient available cash to fund BOT_TESTNET_BUDGET");
+                bail!(
+                    "account has insufficient available cash to fund {}",
+                    config.budget_variable()
+                );
             }
             database
                 .initialize_budget(
@@ -1060,7 +1176,7 @@ impl TestnetTrader {
             .await?;
         database
             .observe_equity(
-                "testnet",
+                self.client.environment(),
                 &config.symbol,
                 decimal_f64(equity)?,
                 config.max_drawdown,
@@ -1110,10 +1226,10 @@ impl TestnetTrader {
             .bind(&config.symbol)
             .execute(&database.pool)
             .await?;
-        info!(base = %self.rules.base_asset, quote = %self.rules.quote_asset,
+        info!(mode = %config.mode, base = %self.rules.base_asset, quote = %self.rules.quote_asset,
             quote_free = %cash, base_total = %account.total(&self.rules.base_asset),
             tracked_quantity = %self.tracked_quantity, protective_list_id = ?self.protective_list_id,
-            "Binance Spot Testnet state reconciled");
+            "Binance Spot state reconciled");
         Ok(ProtectionState::Settled)
     }
 
@@ -1143,9 +1259,10 @@ impl TestnetTrader {
 
     pub fn notify_recovered(&mut self) {
         if self.connection_warning_active {
-            self.alerts.notify(
-                "CRUX TESTNET CONNECTION RECOVERED\nMarket and user-data streams reconciled.",
-            );
+            self.alerts.notify(format!(
+                "CRUX {} CONNECTION RECOVERED\nMarket and user-data streams reconciled.",
+                self.client.alert_mode()
+            ));
             self.connection_warning_active = false;
         }
     }
@@ -1196,7 +1313,7 @@ impl TestnetTrader {
         let order = &orders[0];
         database
             .record_exchange_order(
-                "testnet",
+                self.client.environment(),
                 &config.symbol,
                 id,
                 &order.client_order_id,
@@ -1206,6 +1323,19 @@ impl TestnetTrader {
                 decimal_f64(Decimal::from_str(&order.cummulative_quote_qty)?)?,
                 now_ms()?,
             )
+            .await?;
+        if config.mode == ExecutionMode::Live {
+            self.finish_live_market(database, &config.symbol, &order.client_order_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn finish_live_market(&self, database: &Database, symbol: &str, id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM live_market_intent WHERE symbol=? AND client_id=?")
+            .bind(symbol)
+            .bind(id)
+            .execute(&database.pool)
             .await?;
         Ok(())
     }
@@ -1222,7 +1352,7 @@ impl TestnetTrader {
         anyhow::ensure!(
             !open
                 .iter()
-                .any(|order| order.client_order_id.starts_with("crux")),
+                .any(|order| self.client.owns_order(&order.client_order_id)),
             "orders appeared after protection rejection; reconcile before selling"
         );
         let account = self.client.account().await?;
@@ -1231,7 +1361,7 @@ impl TestnetTrader {
                 .min(account.free(&self.rules.base_asset)),
         );
         self.rules.validate_quantity(quantity)?;
-        self.alerts.notify(format!("CRUX TESTNET CRITICAL\nProtection rejected: {reason}\nClosing tracked quantity {quantity} for {}.",config.symbol));
+        self.alerts.notify(format!("CRUX {} CRITICAL\nProtection rejected: {reason}\nClosing tracked quantity {quantity} for {}.",self.client.alert_mode(),config.symbol));
         let exit = self
             .client
             .market_sell(&config.symbol, quantity, &self.rules)
@@ -1252,6 +1382,10 @@ impl TestnetTrader {
     }
 
     pub async fn manual(config: &Config, side: Signal) -> Result<()> {
+        anyhow::ensure!(
+            config.mode == ExecutionMode::Testnet,
+            "manual orders require Testnet mode"
+        );
         if std::env::var("BOT_MANUAL_CONFIRM").as_deref() != Ok("TESTNET_ONLY") {
             bail!("manual Testnet orders require BOT_MANUAL_CONFIRM=TESTNET_ONLY");
         }
@@ -1310,7 +1444,9 @@ impl TestnetTrader {
             .unwrap_or((config.stop_loss, config.take_profit));
         self.rules
             .validate_quantity(self.rules.round_quantity(self.tracked_quantity))?;
-        let id = database.begin_oco(&config.symbol).await?;
+        let id = database
+            .begin_oco(&config.symbol, self.client.order_prefix())
+            .await?;
         let placement = self
             .client
             .place_protection(
@@ -1342,7 +1478,7 @@ impl TestnetTrader {
         for order in &list.orders {
             database
                 .record_exchange_order(
-                    "testnet",
+                    self.client.environment(),
                     &config.symbol,
                     order.order_id,
                     &order.client_order_id,
@@ -1361,8 +1497,11 @@ impl TestnetTrader {
             "exchange-hosted Testnet stop-loss/take-profit installed"
         );
         self.alerts.notify(format!(
-            "CRUX TESTNET OCO INSTALLED\nOrder list: {}\nQuantity: {}\nEntry: {}",
-            list.order_list_id, self.tracked_quantity, entry
+            "CRUX {} OCO INSTALLED\nOrder list: {}\nQuantity: {}\nEntry: {}",
+            self.client.alert_mode(),
+            list.order_list_id,
+            self.tracked_quantity,
+            entry
         ));
         Ok(())
     }
@@ -1400,7 +1539,7 @@ impl TestnetTrader {
             let cash = self.portfolio_cash(config, database, &account).await?;
             database
                 .observe_equity(
-                    "testnet",
+                    self.client.environment(),
                     &config.symbol,
                     decimal_f64(cash + self.tracked_quantity * price)?,
                     config.max_drawdown,
@@ -1452,7 +1591,7 @@ impl TestnetTrader {
                 if risk.halted {
                     info!(
                         reason = risk.reason.as_deref().unwrap_or("risk limit reached"),
-                        "Testnet buy signal blocked by risk circuit breaker"
+                        "Spot buy signal blocked by risk circuit breaker"
                     );
                     None
                 } else {
@@ -1482,11 +1621,11 @@ impl TestnetTrader {
                         .rules
                         .round_quote(allocation.min(cap).min(available / (Decimal::ONE + fee)));
                     if quote < self.rules.min_notional {
-                        info!(%available, %quote, "Testnet buy skipped: allocated cash is below the minimum order value");
+                        info!(%available, %quote, "Spot buy skipped: allocated cash is below the minimum order value");
                         None
                     } else {
                         let control = database
-                            .trading_control("testnet", &config.symbol)
+                            .trading_control(self.client.environment(), &config.symbol)
                             .await?
                             .context("equity control unavailable")?;
                         if let Some(reason) = control.entry_block() {
@@ -1535,13 +1674,13 @@ impl TestnetTrader {
                 && let Err(error) = self.install_protection(config, database).await
             {
                 if !error.is::<ProtectionRejected>() {
-                    self.alerts.notify(format!("CRUX TESTNET CRITICAL\nOCO unconfirmed for {}. Trading suspended pending reconciliation.", config.symbol));
+                    self.alerts.notify(format!("CRUX {} CRITICAL\nOCO unconfirmed for {}. Trading suspended pending reconciliation.", self.client.alert_mode(),config.symbol));
                     return Err(error
                         .context("protection unconfirmed; reconciling before any further order"));
                 }
                 warn!(%error, "protection placement rejected; immediately flattening Testnet position");
                 self.alerts.notify(format!(
-                    "CRUX TESTNET CRITICAL\nOCO protection failed: {error}\nFlattening position immediately."
+                    "CRUX {} CRITICAL\nOCO protection failed: {error}\nFlattening position immediately.",self.client.alert_mode()
                 ));
                 let account = self.client.account().await?;
                 let available = self
@@ -1584,7 +1723,7 @@ impl TestnetTrader {
         if !stale_entry {
             database
                 .observe_equity(
-                    "testnet",
+                    self.client.environment(),
                     &config.symbol,
                     decimal_f64(equity)?,
                     config.max_drawdown,
@@ -1605,8 +1744,8 @@ impl TestnetTrader {
     ) -> Result<()> {
         if event.event_type != "executionReport"
             || event.symbol != config.symbol
-            || !(event.client_order_id.starts_with("crux")
-                || event.original_client_id.starts_with("crux"))
+            || !(self.client.owns_order(&event.client_order_id)
+                || self.client.owns_order(&event.original_client_id))
         {
             return Ok(());
         }
@@ -1631,7 +1770,7 @@ pub async fn run_stream(
         .with_context(|| format!("failed to connect to {url}"))?;
     info!(%url, "Testnet market stream connected");
     let (mut writer, mut reader) = socket.split();
-    let (user_socket, _) = connect_async(&config.testnet_ws_api_base)
+    let (user_socket, _) = connect_async(config.user_stream_endpoint())
         .await
         .context("failed to connect to Testnet user-data WebSocket API")?;
     let (mut user_writer, mut user_reader) = user_socket.split();

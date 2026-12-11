@@ -308,6 +308,15 @@ After deploying to Testnet, run `pause`, verify the health response, restart the
 
 ## Binance Spot live mode
 
+Use [the live environment template](crypto-bot-live.env.example) for preflight. The template uses BTCUSDT and port 3002 alongside the Testnet service. Install it as `/etc/crypto-bot/crypto-bot-live.env` with mode `0600`, owned by root, and fill in the four blank settings there. Use the following preflight command on the server:
+
+```bash
+sudo systemd-run --quiet --wait --pipe --collect \
+  --property=User=crypto-bot \
+  --property=EnvironmentFile=/etc/crypto-bot/crypto-bot-live.env \
+  /opt/crypto-bot/bin/crypto-bot live-check
+```
+
 Use a dedicated Binance Spot account or sub-account and a separate service configuration. Set `BOT_MODE=live`, `BINANCE_LIVE_API_KEY`, `BINANCE_LIVE_SECRET_KEY`, `BOT_LIVE_BUDGET` (in the symbol's quote currency), and `LIVE_DATABASE_URL=sqlite:///absolute/path/crypto_bot_live.db?mode=rwc`. Use a new private database file on the service host and a different loopback API port if running alongside Testnet. Configure the order cap, realized loss, drawdown and entry limits explicitly for the allocation. Use one bot instance and one database for the account. The file is tied to the configured symbol and API key fingerprint, so handle key rotation as an operator migration with the bot stopped and the account reconciled.
 
 Run `crypto-bot live-check` with the live environment. It reads the account and symbol filters and sends Binance's test order request, which validates parameters and permissions without executing a trade. Use a Spot-trading key restricted to the server IP with withdrawals disabled. Review the account, limits, and live backup path before enabling execution.
@@ -316,4 +325,43 @@ To start the live service, set `BOT_LIVE_TRADING=I_ACCEPT_REAL_ORDERS`. A fresh 
 
 The live bot saves market order and protective order identifiers before submission. If an order remains unconfirmed, keep the database and reconcile the identifier against Binance before intervening. A fresh database is refused when bot orders from an earlier live run are present. Use a verified backup when recovering an existing run.
 
-The Testnet backup unit targets the Testnet database. Configure and rehearse a separate online SQLite backup for the live database before resuming entries. Check the effective live commissions, including fees paid in a third asset, when evaluating results. The ledger preserves fees in their native asset and currently converts only base and quote commissions into quote P&L.
+### Start the live service with entries paused
+
+After preflight passes, install the live units from the server checkout at `/home/src/crypto-bot`. The paths below match the live environment template. The same backup script serves both units and writes live backups to `/var/backups/crypto-bot-live`.
+
+```bash
+cd /home/src/crypto-bot
+sudo install -d -o crypto-bot -g crypto-bot -m 0700 /var/lib/crypto-bot-live /var/backups/crypto-bot-live
+sudo install -o root -g root -m 0755 deploy/backup-sqlite.sh /opt/crypto-bot/bin/backup-sqlite.sh
+sudo install -o root -g root -m 0644 deploy/systemd/crypto-bot-live{.service,-backup.service,-backup.timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+Save the pause before enabling the service. Run both the pause command and the status check against the live environment.
+
+```bash
+live_control() {
+    sudo systemd-run --quiet --wait --pipe --collect \
+      --property=User=crypto-bot \
+      --property=EnvironmentFile=/etc/crypto-bot/crypto-bot-live.env \
+      --working-directory=/var/lib/crypto-bot-live \
+      /opt/crypto-bot/bin/crypto-bot "$1"
+}
+live_control pause
+```
+
+Confirm the output reports `environment: live` and `paused: true`. Set `BOT_LIVE_TRADING=I_ACCEPT_REAL_ORDERS` in the live environment file and start the live service. Starting with a saved pause keeps entries blocked. An existing tracked position can still trigger recovery and exits.
+
+```bash
+sudo systemctl start crypto-bot-live.service
+sudo journalctl -u crypto-bot-live.service -n 30 --no-pager
+curl -sS http://127.0.0.1:3002/api/health
+curl -sS http://127.0.0.1:3002/api/status
+sudo systemctl start crypto-bot-live-backup.service
+sudo journalctl -u crypto-bot-live-backup.service -n 8 --no-pager
+sudo systemctl enable --now crypto-bot-live-backup.timer
+```
+
+After a candle closes, verify health, the persisted pause, the configured budget and the flat position for a new account. Check for a fresh `Created` line under `/var/backups/crypto-bot-live`. Rehearse the restore into a separate file as above using the live backup directory and filename prefix.
+
+Check the effective live commissions, including fees paid in a third asset, when evaluating results. The ledger preserves fees in their native asset and currently converts only base and quote commissions into quote P&L.

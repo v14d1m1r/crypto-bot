@@ -1,0 +1,15 @@
+[Unit]
+Description=Back up CRUX live SQLite database
+ConditionPathExists=/var/lib/crypto-bot-live/crypto_bot_live.db
+
+[Service]
+Type=oneshot
+User=crypto-bot
+Group=crypto-bot
+ExecStart=/opt/crypto-bot/bin/backup-sqlite.sh live
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/crypto-bot-live /var/backups/crypto-bot-live

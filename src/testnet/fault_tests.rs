@@ -529,6 +529,13 @@ async fn fault_harness_strategy_buy_combines_dust_and_installs_protection() {
     assert_eq!(trader.protective_list_id, Some(999));
     assert_eq!(state.market_calls.load(Ordering::SeqCst), 1);
     assert_eq!(state.oco_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        trader
+            .protection_reference_price(&database, &config().symbol)
+            .await
+            .unwrap(),
+        Some(Decimal::from(100))
+    );
     server.abort();
 }
 
@@ -825,8 +832,10 @@ async fn fault_harness_v2_risk_sizing_and_persisted_oco() {
             "transactTime":1201, "status":"FILLED", "side":"BUY", "executedQty":"0.25", "cummulativeQuoteQty":"25"
         })],
         vec![
-            json!({"id":900,"orderId":99,"price":"100","qty":"0.25","quoteQty":"25",
-        "commission":"0","commissionAsset":"USDT","time":1201,"isBuyer":true}),
+            json!({"id":900,"orderId":99,"price":"99","qty":"0.15","quoteQty":"14.85",
+                "commission":"0.0001","commissionAsset":"BTC","time":1201,"isBuyer":true}),
+            json!({"id":901,"orderId":99,"price":"101.50","qty":"0.10","quoteQty":"10.15",
+                "commission":"0.025","commissionAsset":"USDT","time":1202,"isBuyer":true}),
         ],
     ));
     let (base, server) = spawn_mock(state.clone()).await;
@@ -865,6 +874,9 @@ async fn fault_harness_v2_risk_sizing_and_persisted_oco() {
     state.protection_installed.store(false, Ordering::SeqCst);
     let mut restarted = trader(base, Decimal::ZERO, None);
     restarted.reconcile(&config, &database).await.unwrap();
+    let cost_basis = Decimal::new(25025, 3) / Decimal::new(2499, 4);
+    assert_eq!(first.entry_price, Some(cost_basis));
+    assert_eq!(restarted.entry_price, Some(cost_basis));
     let requests = state.requested_protection.lock().unwrap();
     assert_eq!(requests.len(), 2);
     for request in requests.iter() {

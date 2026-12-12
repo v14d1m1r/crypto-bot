@@ -1,4 +1,4 @@
-"""Compare local and Binance Spot Testnet positions, orders, or fills."""
+"""Compare Testnet state or inspect protection levels for live Binance Spot orders."""
 import argparse
 import hashlib
 import hmac
@@ -19,14 +19,19 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def exchange_reader(env):
-    base = env.get("BINANCE_TESTNET_REST_BASE", "https://testnet.binance.vision").rstrip("/")
-    if env.get("BOT_MODE") != "testnet" or base not in {
-        "https://testnet.binance.vision", "https://api1.testnet.binance.vision"
-    }:
-        raise ValueError("Expected the service's Binance Spot Testnet configuration")
-    key = env["BINANCE_TESTNET_API_KEY"]
-    secret = env["BINANCE_TESTNET_SECRET_KEY"].encode()
+def exchange_reader(env, mode="testnet"):
+    if env.get("BOT_MODE") != mode:
+        raise ValueError(f"Expected BOT_MODE={mode} in the service environment")
+    if mode == "live":
+        base = "https://api.binance.com"
+        prefix = "BINANCE_LIVE"
+    else:
+        base = env.get("BINANCE_TESTNET_REST_BASE", "https://testnet.binance.vision").rstrip("/")
+        if base not in {"https://testnet.binance.vision", "https://api1.testnet.binance.vision"}:
+            raise ValueError("Expected a Binance Spot Testnet endpoint")
+        prefix = "BINANCE_TESTNET"
+    key = env[f"{prefix}_API_KEY"]
+    secret = env[f"{prefix}_SECRET_KEY"].encode()
     http = build_opener(NoRedirect())
     with http.open(base + "/api/v3/time", timeout=10) as response:
         server_time = json.load(response)["serverTime"]
@@ -140,18 +145,50 @@ def compare(db, symbol, trade_id, get):
         print(json.dumps(result))
 
 
+def inspect_live_protection(symbol, sell_ids, get):
+    for sell_id in sell_ids:
+        sell = get("order", symbol=symbol, orderId=sell_id)
+        list_id = sell["orderListId"]
+        if (sell["symbol"] != symbol or sell["orderId"] != sell_id or sell["side"] != "SELL"
+                or not sell["clientOrderId"].startswith("cruxL") or list_id < 0):
+            raise ValueError(f"Order {sell_id} is not a live bot sell in an order list for {symbol}")
+        protection = get("orderList", orderListId=list_id)
+        if (protection["symbol"] != symbol or protection["orderListId"] != list_id
+                or protection["contingencyType"] != "OCO"
+                or sell_id not in {leg["orderId"] for leg in protection["orders"]}):
+            raise ValueError(f"Order list does not match protective sell {sell_id}")
+        legs = []
+        for leg in protection["orders"]:
+            order = sell if leg["orderId"] == sell_id else get("order", symbol=symbol, orderId=leg["orderId"])
+            if (order["symbol"] != symbol or order["orderId"] != leg["orderId"]
+                    or order["orderListId"] != list_id or order["side"] != "SELL"):
+                raise ValueError(f"Order {leg['orderId']} does not match OCO list {list_id}")
+            legs.append({key: order[key] for key in (
+                "orderId", "type", "status", "stopPrice", "origQty", "executedQty", "cummulativeQuoteQty"
+            )})
+        print(json.dumps({"symbol": symbol, "sell_order_id": sell_id, "order_list_id": list_id,
+                          "legs": legs}, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trade_id", type=int, nargs="?")
     parser.add_argument("--position", action="store_true", help="compare the current BTCUSDT position and open orders")
+    parser.add_argument("--live-protection", type=int, nargs="+", metavar="SELL_ORDER_ID",
+                        help="read Binance's saved OCO trigger prices for live bot sells")
     args = parser.parse_args()
+    symbol = os.getenv("BOT_SYMBOL", "BTCUSDT").upper()
+    if args.live_protection:
+        if args.position or args.trade_id is not None:
+            parser.error("--live-protection cannot be combined with Testnet checks")
+        inspect_live_protection(symbol, args.live_protection, exchange_reader(os.environ, "live"))
+        return
     if args.position and args.trade_id is not None:
         parser.error("--position and trade_id are mutually exclusive")
     url = os.getenv("TESTNET_DATABASE_URL", "sqlite://crypto_bot_testnet.db?mode=rwc")
     if not url.startswith("sqlite://"):
         raise ValueError("Expected a file-backed sqlite:// Testnet database URL")
     path = Path(unquote(url[len("sqlite://"):].partition("?")[0])).resolve()
-    symbol = os.getenv("BOT_SYMBOL", "BTCUSDT").upper()
     with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
         if args.position:
             compare_position(db, symbol, exchange_reader(os.environ))

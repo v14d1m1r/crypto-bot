@@ -1441,9 +1441,10 @@ impl TestnetTrader {
     }
 
     async fn install_protection(&mut self, config: &Config, database: &Database) -> Result<()> {
-        let entry = self
-            .entry_price
-            .context("cannot protect a position without entry price")?;
+        let reference_price = self
+            .protection_reference_price(database, &config.symbol)
+            .await?
+            .context("cannot protect a position without a reference price")?;
         let (stop_loss, take_profit) = database
             .protection_risk(&config.symbol)
             .await?
@@ -1459,7 +1460,7 @@ impl TestnetTrader {
                 &config.symbol,
                 &id,
                 self.tracked_quantity,
-                entry,
+                reference_price,
                 stop_loss,
                 take_profit,
                 &self.rules,
@@ -1500,14 +1501,15 @@ impl TestnetTrader {
         self.protective_list_id = Some(list.order_list_id);
         info!(
             order_list_id = list.order_list_id,
+            %reference_price,
             "exchange-hosted Testnet stop-loss/take-profit installed"
         );
         self.alerts.notify(format!(
-            "CRUX {} OCO INSTALLED\nOrder list: {}\nQuantity: {}\nEntry: {}",
+            "CRUX {} OCO INSTALLED\nOrder list: {}\nQuantity: {}\nProtection reference: {}",
             self.client.alert_mode(),
             list.order_list_id,
             self.tracked_quantity,
-            entry
+            reference_price
         ));
         Ok(())
     }
@@ -1558,27 +1560,10 @@ impl TestnetTrader {
         if self.tracked_quantity > Decimal::ZERO && !dust && self.protective_list_id.is_none() {
             self.install_protection(config, database).await?;
         }
-        let (stop_loss, take_profit) = database
-            .protection_risk(&config.symbol)
-            .await?
-            .unwrap_or((config.stop_loss, config.take_profit));
         let stale_entry = config.candle_is_stale(candle.close_time, now_ms()?);
-        let exit_reason = self.entry_price.and_then(|entry| {
-            let change = price / entry - Decimal::ONE;
-            if self.protective_list_id.is_none()
-                && change <= -Decimal::from_str(&stop_loss.to_string()).ok()?
-            {
-                Some("stop loss")
-            } else if self.protective_list_id.is_none()
-                && change >= Decimal::from_str(&take_profit.to_string()).ok()?
-            {
-                Some("take profit")
-            } else if signal == Some(Signal::Sell) {
-                Some("EMA crossover")
-            } else {
-                None
-            }
-        });
+        // Tradable positions have exchange-hosted stops and targets at this point.
+        let exit_reason =
+            (self.entry_price.is_some() && signal == Some(Signal::Sell)).then_some("EMA crossover");
         let order_and_reason = if dust
             && self.protective_list_id.is_none()
             && signal == Some(Signal::Buy)

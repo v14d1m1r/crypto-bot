@@ -135,6 +135,34 @@ async fn save_summary(
 }
 
 impl TestnetTrader {
+    pub(super) async fn protection_reference_price(
+        &self,
+        database: &Database,
+        symbol: &str,
+    ) -> Result<Option<Decimal>> {
+        let totals: Option<String> = sqlx::query_scalar(
+            "SELECT o.totals FROM exchange_summary_links l
+             JOIN trades t ON t.id = l.trade_row
+             JOIN testnet_order_totals o ON o.symbol = l.symbol AND o.order_id = l.order_id
+             WHERE l.environment = ? AND l.symbol = ? AND t.side = 'BUY'
+             ORDER BY t.timestamp DESC, t.id DESC LIMIT 1",
+        )
+        .bind(self.client.environment())
+        .bind(symbol)
+        .fetch_optional(&database.pool)
+        .await?;
+        let Some(totals) = totals else {
+            // Legacy positions may predate exchange fill replay.
+            return Ok(self.entry_price);
+        };
+        let totals: Totals = serde_json::from_str(&totals)?;
+        anyhow::ensure!(
+            totals.base > Decimal::ZERO && totals.quote > Decimal::ZERO,
+            "invalid buy fill totals for {symbol} protection"
+        );
+        Ok(Some(totals.quote / totals.base))
+    }
+
     pub(super) async fn replay_fills(
         &mut self,
         database: &Database,

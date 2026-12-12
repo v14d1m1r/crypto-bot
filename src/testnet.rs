@@ -150,9 +150,15 @@ fn execution_event<'de, D: serde::Deserializer<'de>>(
         return Ok(None);
     };
     match value.get("e").and_then(serde_json::Value::as_str) {
-        Some("executionReport") => serde_json::from_value(value)
-            .map(Some)
-            .map_err(serde::de::Error::custom),
+        Some("executionReport") => UserEvent::deserialize(&value).map(Some).map_err(|error| {
+            let null_fields = ["s", "i", "c", "C", "S", "X", "z", "Z"]
+                .into_iter()
+                .filter(|field| value.get(field).is_some_and(serde_json::Value::is_null))
+                .collect::<Vec<_>>();
+            serde::de::Error::custom(format!(
+                "execution report: {error}; null fields: {null_fields:?}"
+            ))
+        }),
         Some("eventStreamTerminated") => Err(serde::de::Error::custom(
             "Binance terminated the user-data subscription; reconnect required",
         )),
@@ -163,7 +169,7 @@ fn execution_event<'de, D: serde::Deserializer<'de>>(
     }
 }
 
-fn optional_original_id<'de, D: serde::Deserializer<'de>>(
+fn nullable_client_id<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<String, D::Error> {
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
@@ -175,7 +181,7 @@ struct UserEvent {
     event_type: String,
     #[serde(rename = "s")]
     symbol: String,
-    #[serde(rename = "c")]
+    #[serde(rename = "c", default, deserialize_with = "nullable_client_id")]
     client_order_id: String,
     #[serde(rename = "S")]
     side: String,
@@ -187,7 +193,7 @@ struct UserEvent {
     cumulative_quantity: String,
     #[serde(rename = "Z")]
     cumulative_quote: String,
-    #[serde(rename = "C", default, deserialize_with = "optional_original_id")]
+    #[serde(rename = "C", default, deserialize_with = "nullable_client_id")]
     original_client_id: String,
 }
 
@@ -816,15 +822,15 @@ impl TestnetTrader {
         }
         if risk.halted {
             let reason = risk.reason.as_deref().unwrap_or("risk limit reached");
-            warn!(
-                reason,
-                daily_realized_pnl = risk.daily_realized_pnl,
-                entries_today = risk.entries_today,
-                consecutive_losses = risk.consecutive_losses,
-                "Spot risk circuit breaker is active; new buys are disabled"
-            );
             let key = (risk.utc_day_start, reason.to_owned());
             if self.last_risk_alert.as_ref() != Some(&key) {
+                warn!(
+                    reason,
+                    daily_realized_pnl = risk.daily_realized_pnl,
+                    entries_today = risk.entries_today,
+                    consecutive_losses = risk.consecutive_losses,
+                    "Spot risk circuit breaker is active; new buys are disabled"
+                );
                 self.alerts.notify(format!(
                     "CRUX {} RISK HALT\n{}\nDaily PnL: {:.8}\nEntries: {}\nConsecutive losses: {}",
                     self.client.alert_mode(),
@@ -1205,7 +1211,7 @@ impl TestnetTrader {
         {
             warn!(quantity = %self.tracked_quantity, %price,
                 min_notional = %self.rules.min_notional,
-                "retaining Testnet dust in accounting; too small for protection or sale");
+                "retaining Spot dust in accounting; too small for protection or sale");
         } else if self.tracked_quantity > Decimal::ZERO && self.protective_list_id.is_none() {
             if let Err(error) = self.install_protection(config, database).await {
                 if !error.is::<ProtectionRejected>() || self.working_market_order {
@@ -1742,10 +1748,42 @@ impl TestnetTrader {
         database: &Database,
         event: UserEvent,
     ) -> Result<()> {
-        if event.event_type != "executionReport"
-            || event.symbol != config.symbol
-            || !(self.client.owns_order(&event.client_order_id)
-                || self.client.owns_order(&event.original_client_id))
+        if event.event_type != "executionReport" || event.symbol != config.symbol {
+            return Ok(());
+        }
+        let event = if event.client_order_id.is_empty() && event.original_client_id.is_empty() {
+            let stored: Option<String> = sqlx::query_scalar("SELECT client_order_id FROM exchange_orders WHERE environment=? AND symbol=? AND exchange_order_id=?")
+                .bind(self.client.environment()).bind(&config.symbol).bind(event.order_id)
+                .fetch_optional(&database.pool).await?;
+            let id = match stored.filter(|id| self.client.owns_order(id)) {
+                Some(id) => id,
+                None => {
+                    let order = self
+                        .client
+                        .query_order_by_id(&config.symbol, event.order_id)
+                        .await
+                        .context("could not verify execution report without client order IDs")?;
+                    anyhow::ensure!(
+                        order.symbol == config.symbol && order.order_id == event.order_id,
+                        "execution report order identity mismatch"
+                    );
+                    if !self.client.owns_order(&order.client_order_id) {
+                        return Ok(());
+                    }
+                    order.client_order_id
+                }
+            };
+            // Reconciliation validates the exchange order and cumulative quantities
+            // before replaying its fills, even when the stream omitted the IDs.
+            UserEvent {
+                original_client_id: id,
+                ..event
+            }
+        } else {
+            event
+        };
+        if !self.client.owns_order(&event.client_order_id)
+            && !self.client.owns_order(&event.original_client_id)
         {
             return Ok(());
         }
@@ -1768,11 +1806,11 @@ pub async fn run_stream(
     let (socket, _) = connect_async(&url)
         .await
         .with_context(|| format!("failed to connect to {url}"))?;
-    info!(%url, "Testnet market stream connected");
+    info!(mode = %config.mode, %url, "Binance Spot market stream connected");
     let (mut writer, mut reader) = socket.split();
     let (user_socket, _) = connect_async(config.user_stream_endpoint())
         .await
-        .context("failed to connect to Testnet user-data WebSocket API")?;
+        .context("failed to connect to Binance Spot user-data WebSocket API")?;
     let (mut user_writer, mut user_reader) = user_socket.split();
     user_writer
         .send(Message::Text(trader.client.user_subscription()?.into()))
@@ -1780,24 +1818,24 @@ pub async fn run_stream(
     let acknowledgement =
         tokio::time::timeout(std::time::Duration::from_secs(10), user_reader.next())
             .await
-            .context("timed out subscribing to Testnet user-data stream")?
-            .context("Testnet user-data stream closed before subscription")??;
+            .context("timed out subscribing to Binance Spot user-data stream")?
+            .context("Binance Spot user-data stream closed before subscription")??;
     let acknowledgement: serde_json::Value = match acknowledgement {
         Message::Text(text) => serde_json::from_str(&text)?,
-        _ => bail!("unexpected Testnet user-data subscription response"),
+        _ => bail!("unexpected Binance Spot user-data subscription response"),
     };
     if acknowledgement
         .get("status")
         .and_then(serde_json::Value::as_i64)
         != Some(200)
     {
-        bail!("Testnet user-data subscription rejected: {acknowledgement}");
+        bail!("Binance Spot user-data subscription rejected: {acknowledgement}");
     }
-    info!("authoritative Testnet user-data stream subscribed");
+    info!(mode = %config.mode, "Binance Spot user-data stream subscribed");
     trader
         .reconcile(config, database)
         .await
-        .context("failed to reconcile Testnet state after stream connection")?;
+        .context("failed to reconcile Binance Spot state after stream connection")?;
     trader.notify_recovered();
     loop {
         tokio::select! {
@@ -1830,7 +1868,7 @@ pub async fn run_stream(
             message = user_reader.next() => match message {
                 Some(Ok(Message::Text(text))) => {
                     let envelope: UserEnvelope = serde_json::from_str(&text)
-                        .context("invalid Testnet user-data event")?;
+                        .context("invalid Binance Spot user-data event")?;
                     if let Some(event) = envelope.event { trader.on_user_event(config, database, event).await?; }
                 }
                 Some(Ok(Message::Ping(payload))) => user_writer.send(Message::Pong(payload)).await?,

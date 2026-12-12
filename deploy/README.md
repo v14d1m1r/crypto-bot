@@ -362,6 +362,37 @@ sudo journalctl -u crypto-bot-live-backup.service -n 8 --no-pager
 sudo systemctl enable --now crypto-bot-live-backup.timer
 ```
 
-After a candle closes, verify health, the persisted pause, the configured budget and the flat position for a new account. Check for a fresh `Created` line under `/var/backups/crypto-bot-live`. Rehearse the restore into a separate file as above using the live backup directory and filename prefix.
+After a candle closes, verify health, the persisted pause, the configured budget and the flat position for a new account. Check for a fresh `Created` line under `/var/backups/crypto-bot-live`.
+
+### Rehearse a live database restore
+
+Paste the full path from that `Created` line when prompted. The rehearsal copies the backup into a private temporary directory and checks its contents as the service user.
+
+```bash
+read -r -p "Full live backup path: " backup
+sudo -u crypto-bot bash -e -s -- "$backup" <<'BASH'
+restore_dir=$(mktemp -d /tmp/crux-live-restore.XXXXXXXX)
+restored="$restore_dir/crypto_bot_live.db"
+install -m 0600 -- "$1" "$restored"
+printf 'Restored copy: %s\n' "$restored"
+
+integrity=$(sqlite3 -readonly -bail "$restored" 'PRAGMA integrity_check;')
+printf 'SQLite integrity: %s\n' "$integrity"
+[[ "$integrity" == ok ]]
+
+sqlite3 -readonly -bail -header -column "$restored" <<'SQL'
+SELECT count(*) AS live_identity_rows FROM live_database_identity;
+SELECT symbol, capital FROM testnet_budget;
+SELECT cash, equity, coalesce(position_quantity, 0) AS tracked_btc,
+       datetime(updated_at / 1000, 'unixepoch') AS snapshot_utc
+FROM bot_state;
+SELECT environment, symbol, paused, peak_equity, drawdown_halted
+FROM trading_controls WHERE environment = 'live';
+SELECT count(*) AS pending_market_orders FROM live_market_intent;
+SQL
+BASH
+```
+
+Check for `SQLite integrity: ok`, one live identity row, and the budget and pause state you expect at the backup time. The SQLite budget table keeps its historical name in both modes.
 
 Check the effective live commissions, including fees paid in a third asset, when evaluating results. The ledger preserves fees in their native asset and currently converts only base and quote commissions into quote P&L.

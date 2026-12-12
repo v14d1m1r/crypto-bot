@@ -296,13 +296,13 @@ async fn run_spot_bot(config: Config) -> Result<()> {
         match stream_result {
             Ok(binance::StreamEnd::Shutdown) => break,
             Ok(binance::StreamEnd::Disconnected) => {
-                warn!("Testnet stream disconnected; reconnecting in 5 seconds");
+                warn!(%mode, "Spot stream disconnected; reconnecting in 5 seconds");
                 trader.notify_reconnect(format!(
                     "CRUX {alert_mode} CONNECTION WARNING\nStream disconnected; reconnecting in 5 seconds."),
                 );
             }
             Err(error) => {
-                error!(error = %format!("{error:#}"), "Testnet stream failed; reconnecting in 5 seconds");
+                error!(%mode, error = %format!("{error:#}"), "Spot stream failed; reconnecting in 5 seconds");
                 trader.notify_reconnect(format!(
                     "CRUX {alert_mode} CONNECTION ERROR\n{error}\nRetrying in 5 seconds."
                 ));

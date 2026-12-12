@@ -794,8 +794,15 @@ async fn fault_harness_ignores_duplicate_execution_reports() {
         original_client_id: String::new(),
     };
 
+    let report = serde_json::from_value::<UserEnvelope>(json!({"event":{
+        "e":"executionReport","s":"BTCUSDT","c":null,"C":null,"S":"SELL","X":"FILLED",
+        "i":111,"z":"0.1","Z":"10"
+    }}))
+    .unwrap()
+    .event
+    .unwrap();
     trader
-        .on_user_event(&config, &database, event())
+        .on_user_event(&config, &database, report)
         .await
         .unwrap();
     trader
@@ -1359,7 +1366,7 @@ fn execution_report_accepts_nullable_original_id_and_validates_execution_fields(
     let mut wrong = payload.clone();
     wrong["event"]["C"] = json!(123);
     assert!(serde_json::from_value::<UserEnvelope>(wrong).is_err());
-    for field in ["s", "c", "S", "X", "i", "z", "Z"] {
+    for field in ["s", "S", "X", "i", "z", "Z"] {
         let mut invalid = payload.clone();
         invalid["event"][field] = Value::Null;
         assert!(

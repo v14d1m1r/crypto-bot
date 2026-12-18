@@ -20,12 +20,13 @@ control() {
     --property="EnvironmentFile=$1" --working-directory="$data" "$2" "$3"
 }
 old_paused() {
-  [[ $(sqlite3 -readonly "$db" "SELECT paused FROM trading_controls WHERE environment='live' AND symbol='BTCUSDT'") == 1 ]] ||
+  # SQLite can create WAL sidecars even for read-only queries.
+  [[ $(runuser -u crypto-bot -- sqlite3 -readonly "$db" "SELECT paused FROM trading_controls WHERE environment='live' AND symbol='BTCUSDT'") == 1 ]] ||
     fail "BTC must be paused first"
 }
 both_paused() {
   old_paused
-  [[ -s $sol && $(sqlite3 -readonly "$sol" "SELECT paused FROM trading_controls WHERE environment='live' AND symbol='SOLUSDT'") == 1 ]] ||
+  [[ -s $sol && $(runuser -u crypto-bot -- sqlite3 -readonly "$sol" "SELECT paused FROM trading_controls WHERE environment='live' AND symbol='SOLUSDT'") == 1 ]] ||
     fail "missing SOL database or operator pause"
 }
 verify() {
@@ -50,7 +51,7 @@ case "${1:-}" in
   stage)
     systemctl is-active --quiet "$service" || fail "expected the existing live service"
     [[ -d /var/backups/crypto-bot-live && -f /opt/crypto-bot/bin/backup-sqlite.sh ]] || fail "expected the standard live backup installation"
-    for tool in sqlite3 python3 curl systemd-run; do
+    for tool in sqlite3 python3 curl systemd-run runuser; do
       command -v "$tool" >/dev/null || fail "missing $tool"
     done
     [[ ! -e /etc/systemd/system/crypto-bot-live.service.d/portfolio.conf && ! -e $candidate && ! -e $sol && ! -e $next ]] || fail "previous staging files or SOL database exist"
@@ -100,9 +101,8 @@ PY
 h=json.load(sys.stdin)
 if not (h.get("ok") and h.get("paused") and h.get("ready_for_entries")==False):sys.exit("Current bot must be healthy and paused")'
     # Rehearse against an online copy. Failed checks leave the current bot running paused.
-    trial=$(mktemp -d "$data/portfolio-check.XXXXXXXX")
-    sqlite3 -readonly "$db" ".backup '$trial/btc.db'"
-    chown crypto-bot:crypto-bot "$trial/btc.db" "$trial"
+    trial=$(runuser -u crypto-bot -- mktemp -d "$data/portfolio-check.XXXXXXXX")
+    runuser -u crypto-bot -- sqlite3 -readonly "$db" ".backup '$trial/btc.db'"
     trial_env=$(mktemp /etc/crypto-bot/portfolio-check.XXXXXXXX)
     trap 'unlink "$trial_env"' EXIT
     cat "$candidate" > "$trial_env"
@@ -118,7 +118,8 @@ if not (h.get("ok") and h.get("paused") and h.get("ready_for_entries")==False):s
     cp -p /opt/crypto-bot/bin/backup-sqlite.sh "$backup/backup-sqlite.sh"
     systemctl stop "$service"
     old_paused
-    sqlite3 -readonly "$db" ".backup '$backup/btc.db'"
+    runuser -u crypto-bot -- sqlite3 -readonly "$db" ".backup '$trial/stopped.db'"
+    runuser -u crypto-bot -- cat "$trial/stopped.db" > "$backup/btc.db"
     [[ $(sqlite3 -readonly "$backup/btc.db" 'PRAGMA integrity_check') == ok ]] || fail "invalid backup"
     control "$candidate" "$next" prepare-live-portfolio
     both_paused

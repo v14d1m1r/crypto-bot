@@ -1,5 +1,7 @@
 # Linode Testnet deployment
 
+Already running BTC and SOL on the live service? Follow the [routine live update guide](LIVE-DEPLOYMENT.md) for Git pulls, deployment, verification and recovery.
+
 This runbook deploys the existing **Binance Spot Testnet** mode. It does not enable production trading or real-money credentials.
 
 The first deployment keeps the Rust API private on `127.0.0.1:3001`. Run the dashboard on your local computer and reach the API through an SSH tunnel instead of exposing either service publicly.
@@ -205,6 +207,8 @@ The response includes `budget.initial_equity: 100`. The current equity starts ne
 No database deletion is needed. Keep `BOT_TESTNET_BUDGET=100` on later restarts: the allocation is persistent, so changing/removing the setting will fail startup rather than refill losses. Existing circuit-breaker halts are preserved. Backups include the budget tables. The dashboard excludes pre-budget equity snapshots from its chart and keeps historical trades visible. See the [budget accounting notes](../README.md#testnet-portfolio-budget) for fee handling.
 
 ### Regular code updates
+
+These commands target Testnet. Use the [live updater](LIVE-DEPLOYMENT.md) for the migrated two-market service.
 
 Build and test the new revision before replacing the binary:
 

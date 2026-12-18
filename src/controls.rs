@@ -98,6 +98,104 @@ impl Database {
     }
 }
 
+pub async fn command(action: &str, markets: Vec<crate::config::Config>) -> Result<()> {
+    use crate::config::ExecutionMode;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64;
+    let mut states = Vec::new();
+    let mut errors = Vec::new();
+    for config in markets {
+        let db = match Database::connect_for(&config).await {
+            Ok(db) => db,
+            Err(err) if action == "pause" => {
+                errors.push(format!("{}: {err}", config.symbol));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let environment = config.mode.to_string();
+        if action == "resume" && config.mode == ExecutionMode::Live {
+            ensure!(
+                config.live_trading_enabled,
+                "live resume requires BOT_LIVE_TRADING=I_ACCEPT_REAL_ORDERS"
+            );
+            let budget = db
+                .budget(&config.symbol)
+                .await?
+                .context("verify the paused live service before resuming")?;
+            ensure!(
+                Some(budget.capital.parse::<rust_decimal::Decimal>()?) == config.live_budget,
+                "restore the persisted live budget"
+            );
+            let control = db
+                .trading_control(&environment, &config.symbol)
+                .await?
+                .context("missing controls")?;
+            ensure!(
+                control.equity.is_some()
+                    && !config.candle_is_stale(control.updated_at, now)
+                    && !control.drawdown_halted,
+                "{} equity is stale or halted",
+                config.symbol
+            );
+        }
+        states.push((db, config, environment));
+    }
+    let mut results = Vec::new();
+    for (db, c, env) in &states {
+        match action {
+            "resume" => {
+                if let Err(err) = db.set_paused(env, &c.symbol, false).await {
+                    for (db, c, env) in &states {
+                        if let Err(error) = db.set_paused(env, &c.symbol, true).await {
+                            tracing::error!(%error,symbol=%c.symbol,"could not restore pause");
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+            "pause" => {
+                if let Err(err) = db.set_paused(env, &c.symbol, true).await {
+                    errors.push(format!("{}: {err}", c.symbol));
+                    continue;
+                }
+            }
+            "drawdown-reset"
+                if !c.paired
+                    || db
+                        .trading_control(env, &c.symbol)
+                        .await?
+                        .is_some_and(|x| x.drawdown_halted) =>
+            {
+                db.reset_drawdown(
+                    env,
+                    &c.symbol,
+                    now,
+                    c.stale_data_seconds.saturating_mul(1000),
+                )
+                .await?;
+            }
+            _ => {}
+        }
+    }
+    ensure!(errors.is_empty(), "pause incomplete: {}", errors.join(", "));
+    for (db, c, env) in &states {
+        let control = db.trading_control(env, &c.symbol).await?;
+        results.push(serde_json::json!({
+            "environment":env,"symbol":c.symbol,"max_drawdown":c.max_drawdown,
+            "entry_block":control.as_ref().and_then(|x|x.entry_block()),"control":control
+        }));
+    }
+    let result = if results.len() == 1 {
+        results.remove(0)
+    } else {
+        serde_json::json!(results)
+    };
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

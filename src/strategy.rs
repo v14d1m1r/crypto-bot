@@ -99,6 +99,9 @@ impl StrategyEngine {
             self.on_candle(candle);
         }
     }
+    pub fn last_time(&self) -> Option<i64> {
+        self.previous.as_ref().map(|p| p.candle.close_time)
+    }
     pub fn accepts(&self, candle: &Candle) -> bool {
         candle.validate().is_ok()
             && self

@@ -6,6 +6,12 @@ pub struct TradePlan {
     pub take_profit: f64,
 }
 
+impl TradePlan {
+    pub fn covers_costs(&self, entry: f64, fee: f64, slippage: f64) -> bool {
+        self.take_profit * (1.0 - slippage) * (1.0 - fee) > entry * (1.0 + slippage) * (1.0 + fee)
+    }
+}
+
 pub struct RiskManager;
 impl RiskManager {
     /// Decimal quote budget used by exchange execution, before exchange caps/rounding.

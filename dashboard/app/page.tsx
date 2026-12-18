@@ -3,15 +3,32 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 type BotStatus = { cash:number; equity:number; position_quantity:number|null; entry_price:number|null; last_price:number; updated_at:number };
-type Config = { symbol:string; interval:string; fast_ema:number; slow_ema:number; starting_cash:number; mode:string; strategy?:string; risk_per_trade?:number; position_fraction?:number; max_order_quote?:number };
-type StatusResponse = { bot:BotStatus|null; config:Config; budget?:{ initial_equity:number; started_at:number }|null };
+type Config = {
+  symbol:string; interval:string; fast_ema:number; slow_ema:number; starting_cash:number;
+  mode:'paper'|'testnet'|'live'; strategy:string; risk_per_trade:number; position_fraction:number;
+  max_order_quote:number; max_drawdown:number; fee_rate:number; stop_loss:number; take_profit:number;
+};
+type Market = {
+  bot:BotStatus|null; config:Config;
+  health:{ready_for_entries:boolean; reason:string|null};
+  control:{drawdown:number; paused:boolean; drawdown_halted:boolean}|null;
+  levels:{stop:number; target:number}|null;
+  stats:{closed:number; fees:number; expectancy:number|null; profit_factor:number|null};
+};
+type Snapshot = Market & {trades:Trade[]; equity:Equity[]; candles:Candle[]};
 type Trade = { id:number; timestamp:number; side:string; price:number; quantity:number; fee:number; realized_pnl:number; reason:string };
 type Equity = { timestamp:number; equity:number };
 type Candle = { close_time:number; close:number };
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://127.0.0.1:3001';
-const fallbackConfig: Config = { symbol:'BTCUSDT', interval:'5m', fast_ema:20, slow_ema:50, starting_cash:10000, mode:'paper', strategy:'D', risk_per_trade:0.01 };
-const money = (value = 0) => new Intl.NumberFormat('en-US', { style:'currency', currency:'USD', maximumFractionDigits:2 }).format(value);
+const amount = (value:number|null|undefined, digits=2) => value==null?'—':value.toLocaleString('en-US',{minimumFractionDigits:digits,maximumFractionDigits:digits});
+const percent = (value:number) => (value*100).toFixed(2)+'%';
+const pairName = (symbol:string) => symbol.replace(/USDT$/, '/USDT');
+async function read<T>(path:string):Promise<T> {
+  const response=await fetch(API+'/api/'+path,{cache:'no-store',signal:AbortSignal.timeout(8000)});
+  if(!response.ok) throw new Error('API unavailable');
+  return response.json();
+}
 
 function LineChart({ values, color, label }:{ values:number[]; color:string; label:string }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -38,36 +55,105 @@ function LineChart({ values, color, label }:{ values:number[]; color:string; lab
 }
 
 export default function Home() {
-  const [status,setStatus]=useState<StatusResponse>({bot:null,config:fallbackConfig});
-  const [trades,setTrades]=useState<Trade[]>([]),[equity,setEquity]=useState<Equity[]>([]),[candles,setCandles]=useState<Candle[]>([]);
-  const [online,setOnline]=useState(false);
-  const refresh=useCallback(async()=>{try{
-    const responses=await Promise.all(['status','trades','equity','candles'].map(path=>fetch(`${API}/api/${path}`)));
-    if(!responses.every(response=>response.ok))throw new Error('API unavailable');
-    const [nextStatus,nextTrades,nextEquity,nextCandles]=await Promise.all(responses.map(response=>response.json())) as [StatusResponse, Trade[], Equity[], Candle[]];
-    setStatus(nextStatus);setTrades(nextTrades);setEquity(nextEquity);setCandles(nextCandles);setOnline(true);
-  }catch{setOnline(false)}},[]);
-  useEffect(()=>{const initial=window.setTimeout(refresh,0);const timer=window.setInterval(refresh,5000);return()=>{window.clearTimeout(initial);window.clearInterval(timer)}},[refresh]);
-  const baseline=status.budget?.initial_equity??status.config.starting_cash;
-  const bot=status.bot,pnl=bot?bot.equity-baseline:0,pnlPercent=bot&&baseline>0?(pnl/baseline)*100:0;
-  const lastUpdate=bot?new Date(bot.updated_at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}):'Waiting';
+  const [markets,setMarkets]=useState<Snapshot[]>([]);
+  const [selected,setSelected]=useState('');
+  const [online,setOnline]=useState<boolean|null>(null);
+  const busy=useRef(false);
+  const refresh=useCallback(async()=>{
+    if(busy.current) return;
+    busy.current=true;
+    try {
+      const data=await read<{markets:Market[]}>('portfolio');
+      const next=await Promise.all(data.markets.map(async market=>{
+        const prefix='pairs/'+market.config.symbol+'/';
+        const [trades,equity,candles]=await Promise.all([
+          read<Trade[]>(prefix+'trades'),read<Equity[]>(prefix+'equity'),read<Candle[]>(prefix+'candles')
+        ]);
+        return {...market,trades,equity,candles};
+      }));
+      setMarkets(next);
+      setOnline(true);
+    } catch {setOnline(false)}
+    finally {busy.current=false}
+  },[]);
+  useEffect(()=>{
+    const initial=window.setTimeout(refresh,0);
+    const timer=window.setInterval(refresh,5000);
+    return ()=>{window.clearTimeout(initial);window.clearInterval(timer)};
+  },[refresh]);
+  const current=markets.find(m=>m.config.symbol===selected)??markets[0];
+  if(!current) return <main className="shell"><div className="hero"><h1>CRUX</h1></div>
+    <div className="notice">{online===null?'Connecting to portfolio…':'Portfolio API unavailable. Trading mode and balances are unknown.'}</div>
+    <footer><button onClick={refresh}>RETRY</button></footer></main>;
+
+  const {bot,config,levels,stats,trades,equity,candles,control}=current;
+  const live=config.mode==='live';
+  const total=markets.every(m=>m.bot!=null)?markets.reduce((sum,m)=>sum+(m.bot?.equity??0),0):null;
+  const start=markets.reduce((sum,m)=>sum+m.config.starting_cash,0);
+  const pnl=total==null?null:total-start;
+  const name=pairName(config.symbol);
+  const atr=config.strategy==='D';
+  const level=(key:'stop'|'target')=>{
+    if(bot?.position_quantity) return levels?amount(levels[key],4):'Unconfirmed';
+    if(atr) return key==='stop'?'2 × ATR':'3 × ATR';
+    return percent(key==='stop'?config.stop_loss:config.take_profit);
+  };
 
   return <main className="shell">
-    <header className="topbar"><div className="brand"><span className="brand-mark">C</span><div><strong>CRUX</strong><small>MARKET SYSTEMS</small></div></div><div className="market"><span>{status.config.symbol.replace('USDT','')}</span><i>/</i><span>USDT</span><em>{status.config.interval}</em></div><div className={`connection ${online?'online':''}`}><span/>{online?'SYSTEM LIVE':'API OFFLINE'}</div></header>
-    <section className="hero"><div><p className="eyebrow">{status.config.mode==='testnet'?'BINANCE TESTNET PORTFOLIO':'AUTONOMOUS PAPER PORTFOLIO'}</p><h1>Signal, execution,<br/><span>without the noise.</span></h1></div><div className="strategy-badge"><small>ACTIVE MODEL</small><strong>EMA {status.config.fast_ema} <i>×</i> EMA {status.config.slow_ema}</strong><p>Strategy {status.config.strategy??'A'} · long-only{status.config.strategy==='D'?' · EMA200 / RSI / volume / ATR':''}</p></div></section>
-    {!online&&<div className="notice"><strong>Dashboard API is offline.</strong> Start <code>cargo run -- bot</code>; this screen reconnects automatically.</div>}
-    {status.budget&&<div className="notice">Initial allocation: <strong>{money(baseline)}</strong>. Equity and P&amp;L track this bot&apos;s budget since {new Date(status.budget.started_at).toLocaleString()}; other Testnet funds are excluded. Per-order cap: {money(status.config.max_order_quote??25)}.</div>}
+    <header className="topbar">
+      <div className="brand"><span className="brand-mark">C</span><div><strong>CRUX</strong><small>MARKET SYSTEMS</small></div></div>
+      <div className="market">{name}<em>{config.interval}</em></div>
+      <div className={'connection '+(online?'online':'')}><span/>{online?'API CONNECTED':'API OFFLINE'}</div>
+    </header>
+    <div role="status" className={'environment '+(live?'real':'')}>{live?'LIVE · REAL FUNDS':config.mode.toUpperCase()+' · SIMULATED FUNDS'}</div>
+    {!online&&<div role="alert" className="notice">Connection lost. All figures show the last snapshot. Verify orders directly on the exchange.</div>}
+    <section className="hero">
+      <div><p className="eyebrow">PORTFOLIO EQUITY · USDT</p><h1>{amount(total)}</h1>
+        <p className="change">{pnl==null?'Waiting for balances':<span className={pnl>=0?'positive':'negative'}>{pnl>=0?'+':''}{amount(pnl)} USDT ({percent(pnl/start)})</span>} · {amount(start)} initial</p>
+      </div>
+      <div className="strategy-badge"><small>STRATEGY {config.strategy} · {config.interval}</small>
+        <strong>EMA {config.fast_ema} <i>×</i> EMA {config.slow_ema}</strong>
+        <p>Long only{atr?' · EMA200 / RSI / volume / ATR':''}</p>
+      </div>
+    </section>
+    <nav className="pairs" aria-label="Select a market">
+      {markets.map(m=><button key={m.config.symbol} aria-pressed={current===m} onClick={()=>setSelected(m.config.symbol)}>
+        <b>{pairName(m.config.symbol)}</b><strong>{amount(m.bot?.equity)} USDT</strong>
+        <span className={online&&m.health.ready_for_entries?'positive':'negative'}>{!online?'Status unknown':m.health.ready_for_entries?'Entries enabled':m.health.reason??'Entries blocked'}</span>
+      </button>)}
+    </nav>
+    {control?.paused&&<div className="notice">{name} entries paused by operator.</div>}
+    {control?.drawdown_halted&&<div className="notice">{name} drawdown limit reached. Review the position before resetting.</div>}
     <section className="metrics">
-      <article><label>{status.budget?'BOT BUDGET EQUITY':'NET EQUITY'}</label><strong>{money(bot?.equity??baseline)}</strong><span className={pnl>=0?'positive':'negative'}>{pnl>=0?'↑':'↓'} {pnlPercent.toFixed(2)}%</span></article>
-      <article><label>{status.budget?'BOT CASH':'AVAILABLE CASH'}</label><strong>{money(bot?.cash??baseline)}</strong><span>{status.config.strategy==='D'?`${((status.config.risk_per_trade??0.01)*100).toFixed(1)}% planned risk per trade`:`${((status.config.position_fraction??0.25)*100).toFixed(0)}% of available cash per buy`}</span></article>
-      <article><label>LAST PRICE</label><strong>{bot?money(bot.last_price):'—'}</strong><span>Updated {lastUpdate}</span></article>
-      <article><label>POSITION</label><strong>{bot?.position_quantity?bot.position_quantity.toFixed(6):'FLAT'}</strong><span>{bot?.entry_price?`Entry ${money(bot.entry_price)}`:'Waiting for signal'}</span></article>
+      <article><label>{name} CASH</label><strong>{amount(bot?.cash)}</strong><span>Order cap {amount(config.max_order_quote)} USDT</span></article>
+      <article><label>LAST PRICE</label><strong>{amount(bot?.last_price)}</strong><span>{bot?new Date(bot.updated_at).toLocaleString():'Waiting for update'}</span></article>
+      <article><label>POSITION</label><strong>{!bot?'—':bot.position_quantity?bot.position_quantity.toFixed(6):'FLAT'}</strong><span>{bot?.entry_price?'Entry '+amount(bot.entry_price):atr?percent(config.risk_per_trade)+' planned risk':percent(config.position_fraction)+' allocation'}</span></article>
+      <article><label>DRAWDOWN</label><strong>{control?percent(control.drawdown):'—'}</strong><span>Limit {percent(config.max_drawdown)}</span></article>
     </section>
     <section className="grid">
-      <article className="panel performance"><div className="panel-head"><div><small>PORTFOLIO</small><h2>Equity curve</h2></div><span>LAST {equity.length} CANDLES</span></div>{equity.length>1?<LineChart values={equity.map(point=>point.equity)} color="#b8ff57" label="Portfolio equity over time"/>:<div className="empty-chart">Equity history appears after closed candles</div>}<div className="chart-footer"><span>START {money(baseline)}</span><strong className={pnl>=0?'positive':'negative'}>{pnl>=0?'+':''}{money(pnl)}</strong></div></article>
-      <article className="panel price-panel"><div className="panel-head"><div><small>MARKET</small><h2>{status.config.symbol} close</h2></div><span>BINANCE · {status.config.interval}</span></div>{candles.length>1?<LineChart values={candles.map(candle=>candle.close)} color="#ff8b5c" label={`${status.config.symbol} closing prices`}/>:<div className="empty-chart">Price history appears after closed candles</div>}<div className="risk-row"><div><small>STOP LOSS</small><b>−2.00%</b></div><div><small>TAKE PROFIT</small><b>+4.00%</b></div><div><small>FEE MODEL</small><b>0.10%</b></div></div></article>
+      <article className="panel performance">
+        <div className="panel-head"><div><small>{name} · USDT</small><h2>Equity curve</h2></div><span>{equity.length} SAMPLES</span></div>
+        {equity.length>1?<LineChart values={equity.map(x=>x.equity)} color="#b8ff57" label={name+' equity'}/>:<div className="empty-chart">Waiting for equity samples</div>}
+        <div className="chart-footer"><span>START {amount(config.starting_cash)}</span><strong>NOW {amount(bot?.equity)}</strong></div>
+      </article>
+      <article className="panel price-panel">
+        <div className="panel-head"><div><small>MARKET</small><h2>{name} close</h2></div><span>BINANCE · {config.interval}</span></div>
+        {candles.length>1?<LineChart values={candles.map(x=>x.close)} color="#ff8b5c" label={name+' closing prices'}/>:<div className="empty-chart">Waiting for closed candles</div>}
+        <div className="risk-row"><div><small>{bot?.position_quantity?'LAST STOP':'STOP RULE'}</small><b>{level('stop')}</b></div>
+          <div><small>{bot?.position_quantity?'LAST TARGET':'TARGET RULE'}</small><b>{level('target')}</b></div>
+          <div><small>FEE MODEL / SIDE</small><b>{percent(config.fee_rate)}</b></div></div>
+      </article>
     </section>
-    <section className="panel ledger"><div className="panel-head"><div><small>EXECUTION LEDGER</small><h2>{status.config.mode==='testnet'?'Recent Testnet trades':'Recent paper trades'}</h2></div><span>{trades.length} RECORDED</span></div><div className="table-wrap"><table><thead><tr><th>TIME</th><th>SIDE</th><th>PRICE</th><th>QUANTITY</th><th>REALIZED P&amp;L</th><th>EXIT LOGIC</th></tr></thead><tbody>{trades.length?trades.map(trade=><tr key={trade.id}><td>{new Date(trade.timestamp).toLocaleString()}</td><td><b className={`side ${trade.side.toLowerCase()}`}>{trade.side}</b></td><td>{money(trade.price)}</td><td>{trade.quantity.toFixed(6)}</td><td className={trade.realized_pnl>=0?'positive':'negative'}>{money(trade.realized_pnl)}</td><td>{trade.reason}</td></tr>):<tr><td colSpan={6} className="empty-row">No trades yet. The EMA crossover is monitoring closed candles.</td></tr>}</tbody></table></div></section>
-    <footer><span>{status.config.mode.toUpperCase()} ENVIRONMENT</span><p>Market data by Binance · State persisted in SQLite</p><button onClick={refresh}>REFRESH DATA</button></footer>
+    <section className="panel ledger">
+      <div className="panel-head"><div><small>{config.mode.toUpperCase()} · {name}</small><h2>Recent trades</h2></div><span>LAST {trades.length} ORDERS</span></div>
+      <div className="statistics"><span>{stats.closed} sells</span><span>Profit factor {amount(stats.profit_factor)}</span><span>Average net per sell {amount(stats.expectancy,4)} USDT</span><span>Fees {amount(stats.fees,4)} USDT equivalent*</span></div>
+      <div className="table-wrap"><table><thead><tr>{['TIME','SIDE','PRICE','QUANTITY','FEE','REALIZED P&L','REASON'].map(h=><th key={h}>{h}</th>)}</tr></thead>
+        <tbody>{trades.length?trades.map(t=><tr key={t.id}><td>{new Date(t.timestamp).toLocaleString()}</td>
+          <td><b className={'side '+t.side.toLowerCase()}>{t.side}</b></td><td>{amount(t.price,4)}</td>
+          <td>{t.quantity.toFixed(8)}</td><td>{amount(t.fee,4)}</td><td className={t.realized_pnl>=0?'positive':'negative'}>{t.side==='SELL'?amount(t.realized_pnl,4):'—'}</td><td>{t.reason}</td>
+        </tr>):<tr><td colSpan={7} className="empty-row">No recorded trades for {name}.</td></tr>}</tbody>
+      </table></div>
+    </section>
+    <footer><span>* Third-asset fees excluded from totals</span><button onClick={refresh}>REFRESH DATA</button></footer>
   </main>;
 }

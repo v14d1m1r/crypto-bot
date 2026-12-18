@@ -83,14 +83,115 @@ pub enum StreamEnd {
 }
 
 pub async fn fetch_candles(config: &Config, limit: usize) -> Result<Vec<Candle>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis() as i64;
+    history_until(config, limit, now).await
+}
+
+pub async fn history_until(config: &Config, limit: usize, until: i64) -> Result<Vec<Candle>> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+    let mut end = until;
+    let mut candles = Vec::with_capacity(limit);
+    while candles.len() < limit {
+        let size = (limit - candles.len() + 1).min(1000);
+        let page = fetch_page(&client, config, size, end).await?;
+        let oldest = page
+            .first()
+            .context("no more Binance history available")?
+            .close_time;
+        anyhow::ensure!(oldest <= end, "history did not advance");
+        end = oldest - 1;
+        candles.extend(page.into_iter().rev());
+    }
+    candles.truncate(limit);
+    candles.reverse();
+    check_spacing(config, &candles)?;
+    info!(symbol=%config.symbol,candles=candles.len(),"loaded closed candles");
+    Ok(candles)
+}
+
+fn adjacent(config: &Config, a: i64, b: i64) -> Result<bool> {
+    let gap = b - a;
+    if config.interval == "1M" {
+        return Ok(gap % 86_400_000 == 0 && (28..=31).contains(&(gap / 86_400_000)));
+    }
+    Ok(gap == crate::config::interval_seconds(&config.interval)? * 1000)
+}
+
+fn check_spacing(config: &Config, candles: &[Candle]) -> Result<()> {
+    for bars in candles.windows(2) {
+        anyhow::ensure!(
+            adjacent(config, bars[0].close_time, bars[1].close_time)?,
+            "missing or unordered {} candles after {}",
+            config.symbol,
+            bars[0].close_time
+        );
+    }
+    Ok(())
+}
+
+// Only repair indicator history. Never submit an exchange order for a missed signal.
+pub async fn missing_bars(
+    config: &Config,
+    strategy: &StrategyEngine,
+    next: &Candle,
+) -> Result<Vec<Candle>> {
+    let Some(last) = strategy.last_time() else {
+        return Ok(vec![]);
+    };
+    if adjacent(config, last, next.close_time)? {
+        return Ok(vec![]);
+    }
+    let gap = next.close_time - last;
+    anyhow::ensure!(gap > 0, "out of order stream");
+    let size = if config.interval == "1M" {
+        gap / (28 * 86_400_000) + 1
+    } else {
+        gap / (crate::config::interval_seconds(&config.interval)? * 1000) - 1
+    };
+    anyhow::ensure!(
+        (1..=100_000).contains(&size),
+        "unexpected candle gap; inspect history before resuming"
+    );
+    // endTime selects by OPEN time. Exclude the incoming candle by using its open minus one.
+    let end = if config.interval == "1M" {
+        next.close_time - 27 * 86_400_000
+    } else {
+        next.close_time - crate::config::interval_seconds(&config.interval)? * 1000
+    };
+    let bars = history_until(config, size as usize, end).await?;
+    let bars: Vec<_> = bars
+        .into_iter()
+        .filter(|bar| bar.close_time > last)
+        .collect();
+    anyhow::ensure!(
+        !bars.is_empty()
+            && adjacent(config, last, bars[0].close_time)?
+            && adjacent(config, bars.last().unwrap().close_time, next.close_time)?,
+        "could not restore continuous market history"
+    );
+    warn!(symbol=%config.symbol,count=bars.len(),"replaying missed candles without new entries");
+    Ok(bars)
+}
+
+async fn fetch_page(
+    client: &reqwest::Client,
+    config: &Config,
+    limit: usize,
+    end: i64,
+) -> Result<Vec<Candle>> {
     let url = format!("{}/api/v3/klines", config.rest_base.trim_end_matches('/'));
     let limit = limit.to_string();
-    let response = reqwest::Client::new()
+    let response = client
         .get(url)
         .query(&[
             ("symbol", config.symbol.as_str()),
             ("interval", config.interval.as_str()),
             ("limit", limit.as_str()),
+            ("endTime", end.to_string().as_str()),
         ])
         .send()
         .await
@@ -101,9 +202,6 @@ pub async fn fetch_candles(config: &Config, limit: usize) -> Result<Vec<Candle>>
         .json()
         .await
         .context("invalid Binance kline history response")?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_millis() as i64;
     let candles = rows
         .into_iter()
         .map(|row| {
@@ -137,17 +235,37 @@ pub async fn fetch_candles(config: &Config, limit: usize) -> Result<Vec<Candle>>
         })
         .collect::<Result<Vec<_>>>()?
         .into_iter()
-        .filter(|candle| candle.close_time <= now)
+        .filter(|candle| candle.close_time <= end)
         .collect::<Vec<_>>();
-    if candles.len() < config.warmup() {
-        bail!(
-            "Binance returned only {} candles; need {}",
-            candles.len(),
-            config.warmup()
-        );
-    }
-    info!(candles = candles.len(), "loaded historical candles");
     Ok(candles)
+}
+
+pub async fn replay_paper_bar(
+    config: &Config,
+    database: &Database,
+    trader: &mut PaperTrader,
+    bar: &Candle,
+) -> Result<()> {
+    if let Some(exit) = trader.on_market_candle(bar, None, None, config) {
+        database.record_trade(&config.symbol, &exit).await?;
+    }
+    database
+        .record_candle(&config.symbol, &config.interval, bar)
+        .await?;
+    let equity = trader.equity(bar.close);
+    database
+        .save_state(bar.close_time, trader.state(), bar.close, equity)
+        .await?;
+    database
+        .observe_equity(
+            "paper",
+            &config.symbol,
+            equity,
+            config.max_drawdown,
+            bar.close_time,
+        )
+        .await?;
+    Ok(())
 }
 
 pub async fn run_stream(
@@ -163,6 +281,9 @@ pub async fn run_stream(
         .with_context(|| format!("failed to connect to {url}"))?;
     info!(%url, "market stream connected");
     let (mut writer, mut reader) = socket.split();
+    database
+        .stream_connected
+        .store(true, std::sync::atomic::Ordering::Release);
 
     loop {
         tokio::select! {
@@ -170,16 +291,21 @@ pub async fn run_stream(
                 let _ = writer.close().await;
                 return Ok(StreamEnd::Shutdown);
             }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(90)) => bail!("market stream timed out"),
             message = reader.next() => match message {
                 Some(Ok(Message::Text(text))) => {
                     if let Some(candle) = parse_closed_candle(&text)? {
                         let price = candle.close;
                         if !strategy.accepts(&candle) { continue; }
+                        for bar in missing_bars(config,strategy,&candle).await? {
+                            let _ = strategy.on_candle(&bar);
+                            replay_paper_bar(config,database,trader,&bar).await?;
+                        }
                         let signal = strategy.on_candle(&candle);
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)?
                             .as_millis() as i64;
-                        let stale_entry = config.candle_is_stale(candle.close_time, now)
+                        let stale_entry = config.expired_entry(candle.close_time, now)
                             && signal == Some(crate::strategy::Signal::Buy)
                             && trader.state().position_quantity.is_none();
                         let signal = if stale_entry {
@@ -195,7 +321,8 @@ pub async fn run_stream(
                             database.trading_control("paper",&config.symbol).await?
                         };
                         let blocked = control.as_ref().and_then(|control|control.entry_block()).is_some() || control.is_none();
-                        let signal = if blocked && signal == Some(crate::strategy::Signal::Buy) { None } else { signal };
+                        let signal = if signal == Some(crate::strategy::Signal::Buy) && (blocked ||
+                            database.evaluate_risk("paper",&config.symbol,candle.close_time,config.limits()).await?.halted) { None } else { signal };
                         let (fast, slow) = strategy.averages().unwrap_or_default();
                         debug!(price, fast_ema = fast, slow_ema = slow, close_time = candle.close_time, "candle closed");
                         let trade = trader.on_market_candle(&candle, signal, strategy.atr(), config);
@@ -203,6 +330,7 @@ pub async fn run_stream(
                         database.record_candle(&config.symbol, &config.interval, &candle).await?;
                         if let Some(trade) = &trade {
                             database.record_trade(&config.symbol, trade).await?;
+                            database.evaluate_risk("paper",&config.symbol,candle.close_time,config.limits()).await?;
                             alerts.notify(format!(
                                 "CRUX PAPER {}\n{}\nPrice: {:.8}\nQuantity: {:.8}\nFee: {:.8}\nRealized PnL: {:.8}",
                                 trade.side, trade.reason, trade.price, trade.quantity, trade.fee,
@@ -269,5 +397,60 @@ mod tests {
         );
         assert!(parse_closed_candle(&event.replace("102", "98")).is_err());
         assert!(parse_closed_candle(&event.replace("101", "NaN")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use axum::{Json, Router, extract::Query, routing::get};
+    use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn pagination_drops_incomplete_bar_and_recovers_only_missing_closes() {
+        let app = Router::new().route(
+            "/api/v3/klines",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let end = q["endTime"].parse::<i64>().unwrap() / 60_000;
+                let count = q["limit"].parse::<i64>().unwrap();
+                assert!(count <= 1000);
+                Json(
+                    (end - count + 1..=end)
+                        .map(|t| {
+                            serde_json::json!([
+                                t * 60000,
+                                "2",
+                                "3",
+                                "1",
+                                "2",
+                                "40",
+                                (t + 1) * 60000 - 1
+                            ])
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c = Config::default_for_test();
+        c.rest_base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let bars = history_until(&c, 2002, 3000 * 60_000 + 1).await.unwrap();
+        assert_eq!(bars.len(), 2002);
+        assert_eq!(bars.last().unwrap().close_time, 3000 * 60_000 - 1);
+        let mut strategy = StrategyEngine::new(&c).unwrap();
+        strategy.seed(&bars[..50]);
+        let gap = missing_bars(&c, &strategy, &bars[52]).await.unwrap();
+        assert_eq!(gap.len(), 2);
+        strategy.seed(&gap);
+        assert_eq!(strategy.last_time(), Some(bars[51].close_time));
+        assert!(
+            missing_bars(&c, &strategy, &bars[52])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(check_spacing(&c, &[bars[0].clone(), bars[2].clone()]).is_err());
+        server.abort();
     }
 }

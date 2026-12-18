@@ -57,7 +57,7 @@ impl MockExchange {
 async fn account(State(state): State<Arc<MockExchange>>) -> Response {
     if state
         .fail_account_requests
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
             remaining.checked_sub(1)
         })
         .is_ok()
@@ -168,7 +168,8 @@ async fn place_oco(
     State(state): State<Arc<MockExchange>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    let reply = oco_response(&query["listClientOrderId"]);
+    let mut reply = oco_response(&query["listClientOrderId"]);
+    reply.0["symbol"] = json!(query["symbol"]);
     *state.open_quantity.lock().unwrap() = query.get("quantity").cloned();
     state.requested_protection.lock().unwrap().push(query);
     state.oco_calls.fetch_add(1, Ordering::SeqCst);
@@ -231,6 +232,12 @@ fn oco_response(id: &str) -> Json<Value> {
 
 async fn spawn_mock(state: Arc<MockExchange>) -> (String, JoinHandle<()>) {
     let app = Router::new()
+        .route("/api/v3/time", get(|| async { Json(json!({"serverTime":now_ms().unwrap()})) }))
+        .route("/api/v3/exchangeInfo", get(|| async { Json(json!({"symbols":[{
+            "symbol":"BTCUSDT","baseAsset":"BTC","quoteAsset":"USDT","quoteAssetPrecision":8,"status":"TRADING",
+            "filters":[{"filterType":"LOT_SIZE","minQty":"0.00001","maxQty":"1000","stepSize":"0.00001"},
+            {"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"NOTIONAL","minNotional":"5"}]
+        }]})) }))
         .route("/api/v3/account", get(account))
         .route("/api/v3/allOrders", get(all_orders))
         .route("/api/v3/myTrades", get(account_trades))
@@ -282,11 +289,13 @@ fn trader(rest_base: String, quantity: Decimal, entry: Option<Decimal>) -> Testn
         tracked_quantity: quantity,
         entry_price: entry,
         protective_list_id: None,
+        triggers: None,
         alerts: TelegramAlerter::default(),
         last_risk_alert: None,
         last_reconnect_alert_ms: None,
         connection_warning_active: false,
         working_market_order: false,
+        wallet: None,
     }
 }
 
@@ -1107,16 +1116,11 @@ async fn partial_exit_then_cancel_recovers_additional_fill_once() {
     assert_eq!(db.recent_exchange_fills(10).await.unwrap().len(), 3);
     assert_eq!(state.market_calls.load(Ordering::SeqCst), 0);
     let day_one = db
-        .evaluate_risk("testnet", "BTCUSDT", 1003, TestnetTrader::risk_limits(&cfg))
+        .evaluate_risk("testnet", "BTCUSDT", 1003, cfg.limits())
         .await
         .unwrap();
     let day_two = db
-        .evaluate_risk(
-            "testnet",
-            "BTCUSDT",
-            86_400_001,
-            TestnetTrader::risk_limits(&cfg),
-        )
+        .evaluate_risk("testnet", "BTCUSDT", 86_400_001, cfg.limits())
         .await
         .unwrap();
     assert_eq!(day_one.daily_realized_pnl, 0.34);
@@ -1571,4 +1575,217 @@ async fn live_database_defaults_to_pause_and_retains_an_ambiguous_order_intent()
     old.pool.close().await;
     database.pool.close().await;
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn simultaneous_btc_and_sol_entries_respect_shared_cash_and_isolate_fills() {
+    let btc = buy_exchange();
+    let mut sol = Arc::try_unwrap(buy_exchange()).ok().unwrap();
+    sol.orders[0]["symbol"] = json!("SOLUSDT");
+    sol.trades[0]["commissionAsset"] = json!("SOL");
+    sol.account = json!({"balances":[{"asset":"SOL","free":"0.1","locked":"0"},{"asset":"USDT","free":"100","locked":"0"}]});
+    let sol = Arc::new(sol);
+    let (btc_url, bserver) = spawn_mock(btc.clone()).await;
+    let (sol_url, sserver) = spawn_mock(sol.clone()).await;
+    let mut b = trader(btc_url, Decimal::ZERO, None);
+    let mut s = trader(sol_url, Decimal::ZERO, None);
+    s.rules.base_asset = "SOL".into();
+    let mut bc = config();
+    bc.testnet_budget = Some(50.);
+    bc.position_fraction = 0.2;
+    bc.paired = true;
+    let mut sc = bc.clone();
+    sc.symbol = "SOLUSDT".into();
+    let bd = Database::connect("sqlite::memory:").await.unwrap();
+    let sd = Database::connect("sqlite::memory:").await.unwrap();
+    for (db, c) in [(&bd, &bc), (&sd, &sc)] {
+        db.initialize_budget(
+            &c.symbol,
+            50.into(),
+            Decimal::ZERO,
+            100.into(),
+            Decimal::ZERO,
+            1000,
+        )
+        .await
+        .unwrap();
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    b.share_wallet(sd.clone(), sc.symbol.clone(), lock.clone());
+    s.share_wallet(bd.clone(), bc.symbol.clone(), lock.clone());
+    let mut snapshot = b.client.account().await.unwrap();
+    snapshot
+        .balances
+        .insert("USDT".into(), (99.into(), Decimal::ZERO));
+    assert_eq!(
+        b.available_cash(&bc, &bd, &snapshot).await.unwrap(),
+        Decimal::ZERO
+    );
+    assert_eq!(
+        s.available_cash(&sc, &sd, &snapshot).await.unwrap(),
+        Decimal::ZERO
+    );
+    let candle = buy_candle();
+    let guard = lock.lock().await;
+    let both = async {
+        tokio::try_join!(
+            b.on_candle(&bc, &bd, &candle, Some(Signal::Buy)),
+            s.on_candle(&sc, &sd, &candle, Some(Signal::Buy))
+        )
+    };
+    tokio::pin!(both);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(30), &mut both)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        btc.market_calls.load(Ordering::SeqCst) + sol.market_calls.load(Ordering::SeqCst),
+        0
+    );
+    drop(guard);
+    both.await.unwrap();
+    for (db, symbol, mock) in [(&bd, "BTCUSDT", btc), (&sd, "SOLUSDT", sol)] {
+        assert_eq!(mock.requested_quotes.lock().unwrap().as_slice(), ["10"]);
+        assert_eq!(mock.oco_calls.load(Ordering::SeqCst), 1);
+        let account = db.budget_balance(symbol).await.unwrap().unwrap();
+        assert_eq!(account.cash, Decimal::from(40));
+        assert_eq!(account.quantity, Decimal::new(1, 1));
+        let state = db.load_trader_state().await.unwrap().unwrap();
+        assert_eq!((state.stop, state.target), (Some(98.), Some(104.)));
+        assert_eq!(
+            db.recent_exchange_fills(10).await.unwrap()[0].symbol,
+            symbol
+        );
+    }
+    bserver.abort();
+    sserver.abort();
+}
+
+#[tokio::test]
+async fn migration_keeps_live_history_losses_and_halts_and_never_orders() {
+    let dir = std::env::temp_dir().join(format!(
+        "crux-migrate-{}-{}",
+        std::process::id(),
+        now_ms().unwrap()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let mock = Arc::new(MockExchange::new(account_json("0", "198"), vec![], vec![]));
+    let (base, server) = spawn_mock(mock.clone()).await;
+    let mut c = config();
+    c.mode = ExecutionMode::Live;
+    c.rest_base = base;
+    c.live_api_key = Some("mock".into());
+    c.live_secret_key = Some("mock-secret".into());
+    c.database_url = format!("sqlite://{}/btc.db?mode=rwc", dir.display());
+    c.live_budget = Some(100.into());
+    let db = Database::connect_for(&c).await.unwrap();
+    db.initialize_budget(
+        "BTCUSDT",
+        100.into(),
+        Decimal::ZERO,
+        100.into(),
+        Decimal::ZERO,
+        1000,
+    )
+    .await
+    .unwrap();
+    db.record_budget_flow("BTCUSDT", 1, 1001, (-2).into(), Decimal::ZERO)
+        .await
+        .unwrap();
+    db.record_trade(
+        "BTCUSDT",
+        &Trade {
+            side: "SELL",
+            price: 100.,
+            quantity: 0.1,
+            fee: 0.,
+            timestamp: 1001,
+            realized_pnl: -2.,
+            reason: "prior exit",
+        },
+    )
+    .await
+    .unwrap();
+    db.save_state(
+        1001,
+        TraderState {
+            cash: 98.,
+            position_quantity: None,
+            entry_price: None,
+            entry_fee: None,
+            stop: None,
+            target: None,
+        },
+        100.,
+        98.,
+    )
+    .await
+    .unwrap();
+    db.observe_equity("live", "BTCUSDT", 110., 0.05, 1000)
+        .await
+        .unwrap();
+    db.observe_equity("live", "BTCUSDT", 98., 0.05, 1001)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO testnet_replay VALUES('BTCUSDT',2,'0','0')")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // The already-deployed version predates market_identity.
+    sqlx::query("DROP TABLE market_identity")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    c.live_budget = Some(200.into());
+    let markets = c.markets(Some("BTCUSDT,SOLUSDT")).unwrap();
+    let mut wrong = markets.clone();
+    wrong[0].live_trading_enabled = true;
+    assert!(prepare_live_portfolio(&wrong).await.is_err());
+    let mut wrong = markets.clone();
+    for m in &mut wrong {
+        m.live_budget = Some(150.into());
+    }
+    assert!(prepare_live_portfolio(&wrong).await.is_err());
+    db.set_paused("live", "BTCUSDT", false).await.unwrap();
+    assert!(prepare_live_portfolio(&markets).await.is_err());
+    db.set_paused("live", "BTCUSDT", true).await.unwrap();
+    let pending = db.begin_oco("BTCUSDT", "cruxL").await.unwrap();
+    assert!(prepare_live_portfolio(&markets).await.is_err());
+    db.finish_oco("BTCUSDT", &pending).await.unwrap();
+    let lock = std::fs::File::open(markets[0].live_database_path().unwrap()).unwrap();
+    lock.try_lock().unwrap();
+    assert!(prepare_live_portfolio(&markets).await.is_err());
+    drop(lock);
+    assert!(!markets[1].live_database_path().unwrap().exists());
+    prepare_live_portfolio(&markets).await.unwrap();
+    assert!(prepare_live_portfolio(&markets).await.is_err());
+    assert_eq!(mock.market_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(mock.oco_calls.load(Ordering::SeqCst), 0);
+    let btc = Database::connect_for(&markets[0]).await.unwrap();
+    let sol = Database::connect_for(&markets[1]).await.unwrap();
+    assert_eq!(
+        btc.budget_balance("BTCUSDT").await.unwrap().unwrap().cash,
+        Decimal::from(98)
+    );
+    assert_eq!(btc.recent_trades(10).await.unwrap()[0].realized_pnl, -2.);
+    let state = btc
+        .trading_control("live", "BTCUSDT")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(state.paused && state.drawdown_halted);
+    assert!(
+        sol.trading_control("live", "SOLUSDT")
+            .await
+            .unwrap()
+            .unwrap()
+            .paused
+    );
+    assert!(sol.budget("SOLUSDT").await.unwrap().is_none());
+    for d in [db, btc, sol] {
+        d.pool.close().await;
+    }
+    server.abort();
+    std::fs::remove_dir_all(dir).unwrap();
 }

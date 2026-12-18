@@ -47,3 +47,36 @@ fn backup_service_can_open_wal_database_after_bot_stops() {
     assert!(unit.contains("ProtectSystem=strict"));
     assert!(unit.contains("ReadWritePaths=/var/lib/crypto-bot /var/backups/crypto-bot"));
 }
+
+#[test]
+fn portfolio_examples_use_the_reviewed_limits_and_keep_live_orders_disabled() {
+    for (example, budget) in [
+        (include_str!("../.env.example"), "BOT_STARTING_CASH=200"),
+        (
+            include_str!("../deploy/crypto-bot.env.example"),
+            "BOT_TESTNET_BUDGET=200",
+        ),
+        (
+            include_str!("../deploy/crypto-bot-live.env.example"),
+            "BOT_LIVE_BUDGET=200",
+        ),
+    ] {
+        for expected in [
+            budget,
+            "BOT_SYMBOLS=BTCUSDT,SOLUSDT",
+            "BOT_INTERVAL=4h",
+            "BOT_MAX_ORDER_QUOTE=50",
+            "BOT_RISK_PER_TRADE=0.005",
+        ] {
+            assert!(
+                example.lines().any(|line| line == expected),
+                "missing {expected}"
+            );
+        }
+        assert!(
+            !example
+                .lines()
+                .any(|line| line == "BOT_LIVE_TRADING=I_ACCEPT_REAL_ORDERS")
+        );
+    }
+}

@@ -15,6 +15,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct Database {
+    pub stream_connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) pool: SqlitePool,
 }
 
@@ -109,6 +110,7 @@ pub struct RiskLimits {
 const TRADING_CONTROLS_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS trading_controls (environment TEXT NOT NULL, symbol TEXT NOT NULL, paused INTEGER NOT NULL DEFAULT 0, peak_equity REAL, equity REAL, drawdown REAL NOT NULL DEFAULT 0, drawdown_halted INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(environment,symbol))";
 
 impl Database {
+    #[cfg(test)]
     pub async fn connect(url: &str) -> Result<Self> {
         Self::open(url, None).await
     }
@@ -125,7 +127,52 @@ impl Database {
         } else {
             None
         };
-        Self::open(&config.database_url, identity.as_deref()).await
+        let db = Self::open(&config.database_url, identity.as_deref()).await?;
+        let mut tx = db.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS market_identity (id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL, symbol TEXT NOT NULL, paired INTEGER NOT NULL, allocation REAL)")
+            .execute(&mut *tx).await?;
+        let stored: Option<(String, String, bool, Option<f64>)> =
+            sqlx::query_as("SELECT mode,symbol,paired,allocation FROM market_identity WHERE id=1")
+                .fetch_optional(&mut *tx)
+                .await?;
+        let allocation = (config.paired && config.mode == crate::config::ExecutionMode::Paper)
+            .then_some(config.starting_cash);
+        let expected = (
+            config.mode.to_string(),
+            config.symbol.clone(),
+            config.paired,
+            allocation,
+        );
+        if let Some(stored) = stored {
+            anyhow::ensure!(
+                stored == expected,
+                "database belongs to another market, mode or allocation; restore its original configuration"
+            );
+        } else {
+            let mismatch: bool = sqlx::query_scalar("SELECT EXISTS(SELECT symbol FROM trades WHERE symbol<>?1 UNION ALL SELECT symbol FROM candles WHERE symbol<>?1 UNION ALL SELECT symbol FROM testnet_budget WHERE symbol<>?1 UNION ALL SELECT symbol FROM trading_controls WHERE symbol<>?1 OR environment<>?2 UNION ALL SELECT symbol FROM exchange_orders WHERE symbol<>?1 OR environment<>?2)")
+                .bind(&config.symbol).bind(config.mode.to_string()).fetch_one(&mut *tx).await?;
+            anyhow::ensure!(
+                !mismatch,
+                "legacy database belongs to another symbol or mode"
+            );
+            if config.paired {
+                let used: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM bot_state UNION ALL SELECT 1 FROM trades UNION ALL SELECT 1 FROM testnet_budget UNION ALL SELECT 1 FROM exchange_orders)")
+                    .fetch_one(&mut *tx).await?;
+                anyhow::ensure!(
+                    !used,
+                    "two-pair mode requires fresh databases; reconcile any existing positions first"
+                );
+            }
+            sqlx::query("INSERT INTO market_identity VALUES(1,?,?,?,?)")
+                .bind(expected.0)
+                .bind(expected.1)
+                .bind(expected.2)
+                .bind(expected.3)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(db)
     }
 
     async fn open(url: &str, live_identity: Option<&str>) -> Result<Self> {
@@ -144,7 +191,10 @@ impl Database {
             .connect_with(options)
             .await
             .with_context(|| format!("failed to open SQLite database at {url}"))?;
-        let database = Self { pool };
+        let database = Self {
+            pool,
+            stream_connected: Default::default(),
+        };
         let mut tx = database.pool.begin_with("BEGIN IMMEDIATE").await?;
         let has_marker: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='live_database_identity')",
@@ -561,6 +611,12 @@ impl Database {
         .await?)
     }
 
+    pub async fn record_triggers(&self, levels: Option<(f64, f64)>) -> Result<()> {
+        sqlx::query("INSERT INTO position_risk(id,stop,target) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET stop=excluded.stop,target=excluded.target")
+            .bind(levels.map(|x|x.0)).bind(levels.map(|x|x.1)).execute(&self.pool).await?;
+        Ok(())
+    }
+
     pub async fn save_state(
         &self,
         timestamp: i64,
@@ -917,5 +973,39 @@ mod v2_tests {
         .await
         .unwrap();
         assert_eq!(db.load_trader_state().await.unwrap().unwrap().stop, None);
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[tokio::test]
+    async fn paired_databases_reject_another_symbol_single_mode_and_refunding() {
+        let mut c = Config::default_for_test();
+        let path = std::env::temp_dir().join(format!(
+            "crux-pair-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        c.database_url = format!("sqlite://{}?mode=rwc", path.display());
+        c.paired = true;
+        let db = Database::connect_for(&c).await.unwrap();
+        db.pool.close().await;
+        let mut other = c.clone();
+        other.symbol = "SOLUSDT".into();
+        assert!(Database::connect_for(&other).await.is_err());
+        other = c.clone();
+        other.paired = false;
+        assert!(Database::connect_for(&other).await.is_err());
+        other = c.clone();
+        other.starting_cash *= 2.;
+        assert!(Database::connect_for(&other).await.is_err());
+        Database::connect_for(&c).await.unwrap().pool.close().await;
+        std::fs::remove_file(path).unwrap();
     }
 }

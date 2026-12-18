@@ -19,7 +19,7 @@ use crate::{
     alerts::TelegramAlerter,
     binance::{self, Candle, StreamEnd},
     config::{Config, ExecutionMode},
-    database::{Database, RiskLimits, RiskStatusRow},
+    database::{Database, RiskStatusRow},
     strategy::{Signal, StrategyEngine},
     trader::TraderState,
 };
@@ -87,6 +87,7 @@ struct OrderResponse {
     #[serde(default = "negative_one")]
     order_list_id: i64,
     orig_qty: Option<String>,
+    stop_price: Option<String>,
     status: String,
     side: String,
     executed_qty: String,
@@ -585,24 +586,12 @@ impl TestnetClient {
         symbol: &str,
         client_id: &str,
         quantity: Decimal,
-        entry: Decimal,
-        stop_loss: f64,
-        take_profit: f64,
+        stop: Decimal,
+        take: Decimal,
         rules: &SymbolRules,
     ) -> Result<OrderListResponse> {
         let quantity = rules.round_quantity(quantity);
         rules.validate_quantity(quantity)?;
-        let stop = rules.price_down(
-            entry
-                * (Decimal::ONE
-                    - Decimal::from_str(&stop_loss.to_string()).context("invalid stop loss")?),
-        );
-        let take = rules.price_up(
-            entry
-                * (Decimal::ONE
-                    + Decimal::from_str(&take_profit.to_string())
-                        .context("invalid take profit")?),
-        );
         let suffix = client_id
             .strip_prefix(&format!("{}O", self.order_prefix()))
             .context("invalid OCO client ID")?;
@@ -724,6 +713,26 @@ impl TestnetClient {
 }
 
 impl SymbolRules {
+    fn triggers(
+        &self,
+        entry: Decimal,
+        stop_loss: f64,
+        take_profit: f64,
+    ) -> Result<(Decimal, Decimal)> {
+        let stop = self.price_down(
+            entry
+                * (Decimal::ONE
+                    - Decimal::from_str(&stop_loss.to_string()).context("invalid stop loss")?),
+        );
+        let take = self.price_up(
+            entry
+                * (Decimal::ONE
+                    + Decimal::from_str(&take_profit.to_string())
+                        .context("invalid take profit")?),
+        );
+        Ok((stop, take))
+    }
+
     // Test the rounded, sellable quantity rather than the raw wallet balance.
     // Dust stays in accounting but cannot support an exchange order yet.
     fn is_dust(&self, quantity: Decimal, price: Decimal) -> bool {
@@ -776,12 +785,33 @@ enum ProtectionState {
     RecheckAfterCancel,
 }
 
+#[derive(Clone)]
+struct SharedWallet {
+    peer: Database,
+    symbol: String,
+    entries: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+impl SharedWallet {
+    async fn reserve(&self) -> Result<Decimal> {
+        let cash = self
+            .peer
+            .budget_balance(&self.symbol)
+            .await?
+            .context("other market has no initialized allocation")?
+            .cash;
+        Ok(cash.max(Decimal::ZERO))
+    }
+}
+
 pub struct TestnetTrader {
+    wallet: Option<SharedWallet>,
     client: TestnetClient,
     rules: SymbolRules,
     tracked_quantity: Decimal,
     entry_price: Option<Decimal>,
     protective_list_id: Option<i64>,
+    triggers: Option<(f64, f64)>,
     alerts: TelegramAlerter,
     last_risk_alert: Option<(i64, String)>,
     last_reconnect_alert_ms: Option<i64>,
@@ -790,12 +820,53 @@ pub struct TestnetTrader {
 }
 
 impl TestnetTrader {
-    fn risk_limits(config: &Config) -> RiskLimits {
-        RiskLimits {
-            max_daily_loss_quote: config.max_daily_loss_quote,
-            max_entries_per_day: config.max_entries_per_day,
-            max_consecutive_losses: config.max_consecutive_losses,
+    pub fn share_wallet(
+        &mut self,
+        peer: Database,
+        symbol: String,
+        entries: std::sync::Arc<tokio::sync::Mutex<()>>,
+    ) {
+        self.wallet = Some(SharedWallet {
+            peer,
+            symbol,
+            entries,
+        });
+    }
+
+    pub async fn verify_funding(&self, markets: &[(Database, Config)]) -> Result<()> {
+        let mut required = Decimal::ZERO;
+        for (db, c) in markets {
+            let balance = db
+                .budget_balance(&c.symbol)
+                .await?
+                .context("missing portfolio budget")?;
+            required += balance.cash.max(Decimal::ZERO);
         }
+        anyhow::ensure!(
+            self.client.account().await?.free("USDT") >= required,
+            "exchange free USDT cannot cover both recorded cash balances ({required}); reconcile account funding"
+        );
+        Ok(())
+    }
+
+    async fn available_cash(
+        &self,
+        config: &Config,
+        database: &Database,
+        account: &AccountSnapshot,
+    ) -> Result<Decimal> {
+        let cash = self.portfolio_cash(config, database, account).await?;
+        let free = account.free(&self.rules.quote_asset);
+        if let Some(wallet) = &self.wallet {
+            let reserved = wallet.reserve().await?;
+            if free < reserved + cash.max(Decimal::ZERO) {
+                warn!(symbol=%config.symbol, %free, %reserved, "insufficient wallet backing for both allocations; skipping buy");
+                return Ok(Decimal::ZERO);
+            }
+        } else {
+            anyhow::ensure!(!config.paired, "paired entry missing wallet guard");
+        }
+        Ok(cash.min(free).max(Decimal::ZERO))
     }
 
     async fn refresh_risk(
@@ -809,7 +880,7 @@ impl TestnetTrader {
                 self.client.environment(),
                 &config.symbol,
                 timestamp,
-                Self::risk_limits(config),
+                config.limits(),
             )
             .await?;
         let control = database
@@ -832,9 +903,9 @@ impl TestnetTrader {
                     "Spot risk circuit breaker is active; new buys are disabled"
                 );
                 self.alerts.notify(format!(
-                    "CRUX {} RISK HALT\n{}\nDaily PnL: {:.8}\nEntries: {}\nConsecutive losses: {}",
+                    "CRUX {} RISK HALT {}\n{}\nDaily PnL: {:.8}\nEntries: {}\nConsecutive losses: {}",
                     self.client.alert_mode(),
-                    reason,
+                    config.symbol, reason,
                     risk.daily_realized_pnl,
                     risk.entries_today,
                     risk.consecutive_losses
@@ -857,6 +928,10 @@ impl TestnetTrader {
             client.live_database = Some(database.clone());
         }
         let rules = client.symbol_rules(&config.symbol).await?;
+        anyhow::ensure!(
+            !config.paired || rules.quote_asset == "USDT",
+            "portfolio requires USDT markets"
+        );
         let saved = database.load_trader_state().await?;
         let saved_quantity = saved
             .and_then(|state| state.position_quantity)
@@ -875,11 +950,13 @@ impl TestnetTrader {
             tracked_quantity: saved_quantity,
             entry_price,
             protective_list_id: None,
+            triggers: None,
             alerts: TelegramAlerter::from_config(config),
             last_risk_alert: None,
             last_reconnect_alert_ms: None,
             connection_warning_active: false,
             working_market_order: false,
+            wallet: None,
         };
         trader.reconcile(config, database).await?;
         Ok(trader)
@@ -1086,6 +1163,18 @@ impl TestnetTrader {
             self.client.owns_order(&order.client_order_id) && order.order_list_id >= 0
         });
         self.protective_list_id = protective.map(|order| order.order_list_id);
+        let trigger = |leg: char| {
+            open.iter()
+                .find(|o| {
+                    Some(o.order_list_id) == self.protective_list_id
+                        && o.client_order_id
+                            .strip_prefix(self.client.order_prefix())
+                            .is_some_and(|id| id.starts_with(leg))
+                })
+                .and_then(|o| o.stop_price.as_ref()?.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.)
+        };
+        self.triggers = trigger('S').zip(trigger('T'));
 
         if let Some((id, list)) = pending {
             if list.list_order_status == "EXECUTING"
@@ -1166,8 +1255,8 @@ impl TestnetTrader {
                 timestamp,
                 TraderState {
                     entry_fee: None,
-                    stop: None,
-                    target: None,
+                    stop: self.triggers.map(|x| x.0),
+                    target: self.triggers.map(|x| x.1),
                     cash: decimal_f64(cash)?,
                     position_quantity: if self.tracked_quantity.is_zero() {
                         None
@@ -1201,7 +1290,7 @@ impl TestnetTrader {
         {
             let remaining = Decimal::from_str(original)? - Decimal::from_str(&leg.executed_qty)?;
             if remaining != self.rules.round_quantity(self.tracked_quantity) {
-                self.cancel_protection(config).await?;
+                self.cancel_protection(config, database).await?;
                 return Ok(ProtectionState::RecheckAfterCancel);
             }
         }
@@ -1212,17 +1301,18 @@ impl TestnetTrader {
             warn!(quantity = %self.tracked_quantity, %price,
                 min_notional = %self.rules.min_notional,
                 "retaining Spot dust in accounting; too small for protection or sale");
-        } else if self.tracked_quantity > Decimal::ZERO && self.protective_list_id.is_none() {
-            if let Err(error) = self.install_protection(config, database).await {
-                if !error.is::<ProtectionRejected>() || self.working_market_order {
-                    return Err(
-                        error.context("tracked Testnet position has no exchange-hosted protection")
-                    );
-                }
-                self.flatten_unprotected(config, database, &error.to_string())
-                    .await?;
-                return Ok(ProtectionState::RecheckAfterCancel);
+        } else if self.tracked_quantity > Decimal::ZERO
+            && self.protective_list_id.is_none()
+            && let Err(error) = self.install_protection(config, database).await
+        {
+            if !error.is::<ProtectionRejected>() || self.working_market_order {
+                return Err(
+                    error.context("tracked Testnet position has no exchange-hosted protection")
+                );
             }
+            self.flatten_unprotected(config, database, &error.to_string())
+                .await?;
+            return Ok(ProtectionState::RecheckAfterCancel);
         }
 
         if self.working_market_order {
@@ -1395,7 +1485,7 @@ impl TestnetTrader {
         if std::env::var("BOT_MANUAL_CONFIRM").as_deref() != Ok("TESTNET_ONLY") {
             bail!("manual Testnet orders require BOT_MANUAL_CONFIRM=TESTNET_ONLY");
         }
-        let database = Database::connect(&config.database_url).await?;
+        let database = Database::connect_for(config).await?;
         let mut trader = Self::initialize(config, &database).await?;
         if side == Signal::Buy && !trader.tracked_quantity.is_zero() {
             bail!("manual buy refused because a tracked position already exists");
@@ -1451,6 +1541,9 @@ impl TestnetTrader {
             .unwrap_or((config.stop_loss, config.take_profit));
         self.rules
             .validate_quantity(self.rules.round_quantity(self.tracked_quantity))?;
+        let (stop, take) = self
+            .rules
+            .triggers(reference_price, stop_loss, take_profit)?;
         let id = database
             .begin_oco(&config.symbol, self.client.order_prefix())
             .await?;
@@ -1460,9 +1553,8 @@ impl TestnetTrader {
                 &config.symbol,
                 &id,
                 self.tracked_quantity,
-                reference_price,
-                stop_loss,
-                take_profit,
+                stop,
+                take,
                 &self.rules,
             )
             .await;
@@ -1499,14 +1591,17 @@ impl TestnetTrader {
         }
         database.finish_oco(&config.symbol, &id).await?;
         self.protective_list_id = Some(list.order_list_id);
+        self.triggers = Some((decimal_f64(stop)?, decimal_f64(take)?));
+        database.record_triggers(self.triggers).await?;
         info!(
             order_list_id = list.order_list_id,
             %reference_price,
             "exchange-hosted Testnet stop-loss/take-profit installed"
         );
         self.alerts.notify(format!(
-            "CRUX {} OCO INSTALLED\nOrder list: {}\nQuantity: {}\nProtection reference: {}",
+            "CRUX {} OCO INSTALLED {}\nOrder list: {}\nQuantity: {}\nProtection reference: {}",
             self.client.alert_mode(),
+            config.symbol,
             list.order_list_id,
             self.tracked_quantity,
             reference_price
@@ -1514,11 +1609,13 @@ impl TestnetTrader {
         Ok(())
     }
 
-    async fn cancel_protection(&mut self, config: &Config) -> Result<()> {
+    async fn cancel_protection(&mut self, config: &Config, database: &Database) -> Result<()> {
         if let Some(order_list_id) = self.protective_list_id.take() {
             self.client
                 .cancel_protection(&config.symbol, order_list_id)
                 .await?;
+            self.triggers = None;
+            database.record_triggers(None).await?;
             info!(
                 order_list_id,
                 "protective order list canceled before strategy exit"
@@ -1564,6 +1661,12 @@ impl TestnetTrader {
         // Tradable positions have exchange-hosted stops and targets at this point.
         let exit_reason =
             (self.entry_price.is_some() && signal == Some(Signal::Sell)).then_some("EMA crossover");
+        // Serialize buys through settlement. Never make a sell wait for the other market.
+        let wallet = self.wallet.clone();
+        let _entry_guard = match (&wallet, signal) {
+            (Some(w), Some(Signal::Buy)) if dust => Some(w.entries.lock().await),
+            _ => None,
+        };
         let order_and_reason = if dust
             && self.protective_list_id.is_none()
             && signal == Some(Signal::Buy)
@@ -1576,9 +1679,7 @@ impl TestnetTrader {
                 );
                 None
             } else {
-                let risk = self
-                    .refresh_risk(config, database, candle.close_time)
-                    .await?;
+                let risk = self.refresh_risk(config, database, now_ms()?).await?;
                 if risk.halted {
                     info!(
                         reason = risk.reason.as_deref().unwrap_or("risk limit reached"),
@@ -1591,11 +1692,7 @@ impl TestnetTrader {
                         .context("invalid position fraction")?;
                     let cap = Decimal::from_f64_retain(config.max_order_quote)
                         .context("invalid max order quote")?;
-                    let available = self
-                        .portfolio_cash(config, database, &account)
-                        .await?
-                        .min(account.free(&self.rules.quote_asset))
-                        .max(Decimal::ZERO);
+                    let available = self.available_cash(config, database, &account).await?;
                     let fee =
                         Decimal::from_f64_retain(config.fee_rate).context("invalid fee reserve")?;
                     let allocation = if config.strategy == crate::strategy::Variant::D {
@@ -1611,15 +1708,29 @@ impl TestnetTrader {
                     let quote = self
                         .rules
                         .round_quote(allocation.min(cap).min(available / (Decimal::ONE + fee)));
-                    if quote < self.rules.min_notional {
-                        info!(%available, %quote, "Spot buy skipped: allocated cash is below the minimum order value");
+                    // A valid buy can still leave too little sellable base for a protective exit.
+                    let estimated_qty = self
+                        .rules
+                        .round_quantity(quote / price * (Decimal::ONE - fee));
+                    let (stop, _) =
+                        self.rules
+                            .triggers(price, config.stop_loss, config.take_profit)?;
+                    if quote <= Decimal::ZERO
+                        || quote < self.rules.min_notional
+                        || self.rules.is_dust(estimated_qty, stop)
+                        || estimated_qty > self.rules.max_quantity
+                    {
+                        info!(%available, %quote, "Spot buy skipped: estimated trade or protective exit is outside symbol limits");
                         None
                     } else {
                         let control = database
                             .trading_control(self.client.environment(), &config.symbol)
                             .await?
                             .context("equity control unavailable")?;
-                        if let Some(reason) = control.entry_block() {
+                        if config.expired_entry(candle.close_time, now_ms()?) {
+                            warn!("signal expired during entry checks");
+                            None
+                        } else if let Some(reason) = control.entry_block() {
                             info!(reason, "buy blocked immediately before submission");
                             None
                         } else {
@@ -1641,7 +1752,7 @@ impl TestnetTrader {
                 }
             }
         } else if let Some(reason) = exit_reason.filter(|_| !dust) {
-            self.cancel_protection(config).await?;
+            self.cancel_protection(config, database).await?;
             let account = self.client.account().await?;
             let quantity = self
                 .tracked_quantity
@@ -1697,8 +1808,8 @@ impl TestnetTrader {
                 candle.close_time,
                 TraderState {
                     entry_fee: None,
-                    stop: None,
-                    target: None,
+                    stop: self.triggers.map(|x| x.0),
+                    target: self.triggers.map(|x| x.1),
                     cash: decimal_f64(cash)?,
                     position_quantity: if self.tracked_quantity.is_zero() {
                         None
@@ -1722,8 +1833,7 @@ impl TestnetTrader {
                 )
                 .await?;
         }
-        self.refresh_risk(config, database, candle.close_time)
-            .await?;
+        self.refresh_risk(config, database, now_ms()?).await?;
         Ok(())
     }
 
@@ -1821,6 +1931,9 @@ pub async fn run_stream(
         .reconcile(config, database)
         .await
         .context("failed to reconcile Binance Spot state after stream connection")?;
+    database
+        .stream_connected
+        .store(true, std::sync::atomic::Ordering::Release);
     trader.notify_recovered();
     loop {
         tokio::select! {
@@ -1829,14 +1942,22 @@ pub async fn run_stream(
                 let _ = user_writer.close().await;
                 return Ok(StreamEnd::Shutdown);
             },
+            _ = tokio::time::sleep(std::time::Duration::from_secs(90)) => bail!("spot stream timed out"),
             message = reader.next() => match message {
                 Some(Ok(Message::Text(text))) => if let Some(candle) = binance::parse_closed_candle(&text)? {
                     if !strategy.accepts(&candle) { continue; }
+                    let missed=binance::missing_bars(config,strategy,&candle).await?;
+                    for bar in &missed {database.record_candle(&config.symbol,&config.interval,bar).await?;}
+                    strategy.seed(&missed);
                     let mut signal = strategy.on_candle(&candle);
                     let mut execution_config = config.clone();
                     if config.strategy == crate::strategy::Variant::D {
                         if let Some(plan) = strategy.atr().and_then(|atr| crate::risk::RiskManager::plan(
                             1.0, 1.0, config.risk_per_trade, candle.close, atr, config.fee_rate)) {
+                            if signal==Some(Signal::Buy) && !plan.covers_costs(candle.close, config.fee_rate, config.slippage) {
+                                info!(symbol=%config.symbol, "skipping entry: ATR target below estimated round-trip costs");
+                                signal=None;
+                            }
                             execution_config.stop_loss = (candle.close - plan.stop_loss) / candle.close;
                             execution_config.take_profit = (plan.take_profit - candle.close) / candle.close;
                         } else if signal == Some(Signal::Buy) { signal = None; }
@@ -1910,6 +2031,166 @@ async fn binance_error(response: reqwest::Response) -> anyhow::Error {
         ),
         Err(error) => anyhow::anyhow!("Binance Testnet returned HTTP {status}: {error}"),
     }
+}
+
+/// The single-market capital must already equal one half of the new total.
+/// This command never constructs an execution trader or submits an order.
+pub async fn prepare_live_portfolio(markets: &[Config]) -> Result<()> {
+    let [btc, sol] = markets else {
+        bail!("expected BTCUSDT,SOLUSDT")
+    };
+    anyhow::ensure!(
+        markets
+            .iter()
+            .all(|c| c.mode == ExecutionMode::Live && c.paired && !c.live_trading_enabled)
+            && btc.symbol == "BTCUSDT"
+            && sol.symbol == "SOLUSDT"
+            && btc.live_budget == sol.live_budget,
+        "prepare-live-portfolio requires live mode, two equal allocations and disabled execution"
+    );
+    let existing = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(btc.live_database_path()?)
+        .context("expected the existing BTC live database")?;
+    existing
+        .try_lock()
+        .context("stop the live bot before preparing its database")?;
+    anyhow::ensure!(
+        !sol.live_database_path()?.try_exists()?,
+        "SOL database already exists; inspect both files before proceeding"
+    );
+    let mut single = btc.clone();
+    single.paired = false;
+    let db = Database::connect_for(&single).await?;
+    let check: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(&db.pool)
+        .await?;
+    anyhow::ensure!(check == "ok", "BTC database integrity check failed");
+    let client = TestnetClient::connect(btc).await?;
+    let rules = client.symbol_rules(&btc.symbol).await?;
+    let price = client.current_price(&btc.symbol).await?;
+    let balance = verify_btc_ledger(&db, btc, &rules, price).await?;
+    for c in markets {
+        anyhow::ensure!(
+            client.open_orders(&c.symbol).await?.is_empty(),
+            "{} has open orders; leave protection in place and reconcile first",
+            c.symbol
+        );
+    }
+    let cursor: i64 =
+        sqlx::query_scalar("SELECT next_id FROM testnet_replay WHERE symbol='BTCUSDT'")
+            .fetch_one(&db.pool)
+            .await
+            .context("missing BTC fill checkpoint")?;
+    anyhow::ensure!(
+        client
+            .account_trades_since(&btc.symbol, cursor)
+            .await?
+            .is_empty(),
+        "BTC fills are pending; reconcile with the current single-pair bot"
+    );
+    anyhow::ensure!(
+        !client
+            .recent_orders(&sol.symbol)
+            .await?
+            .iter()
+            .any(|o| client.owns_order(&o.client_order_id)),
+        "existing bot orders on SOL require separate reconciliation"
+    );
+    let account = client.account().await?;
+    let additional = sol.budget_capital()?.context("missing SOL allocation")?;
+    anyhow::ensure!(
+        account.total("BTC") >= balance.quantity,
+        "BTC balance below ledger"
+    );
+    anyhow::ensure!(
+        account.free("USDT") >= balance.cash + additional,
+        "insufficient free USDT for existing BTC cash {} plus {} for SOL",
+        balance.cash,
+        additional
+    );
+    let mut options = std::fs::OpenOptions::new();
+    options.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let sibling = options.open(sol.live_database_path()?)?;
+    sibling.try_lock()?;
+    let sol_db = Database::connect_for(sol).await?;
+    anyhow::ensure!(
+        sol_db
+            .trading_control("live", "SOLUSDT")
+            .await?
+            .is_some_and(|c| c.paused),
+        "SOL pause missing"
+    );
+    mark_btc_paired(&db).await?;
+    println!(
+        "BTC history retained. Both markets paused. SOL allocation of {additional} USDT will initialize during startup reconciliation."
+    );
+    Ok(())
+}
+
+async fn verify_btc_ledger(
+    db: &Database,
+    c: &Config,
+    rules: &SymbolRules,
+    price: Decimal,
+) -> Result<crate::database::BudgetBalance> {
+    let capital = db
+        .budget(&c.symbol)
+        .await?
+        .context("no existing BTC allocation")?
+        .capital
+        .parse::<Decimal>()?;
+    anyhow::ensure!(
+        Some(capital) == c.live_budget,
+        "existing BTC allocation must equal half of BOT_LIVE_BUDGET"
+    );
+    let balance = db
+        .budget_balance(&c.symbol)
+        .await?
+        .context("missing balance")?;
+    let saved = db.status().await?.context("missing BTC snapshot")?;
+    anyhow::ensure!(
+        balance.cash >= Decimal::ZERO
+            && balance.quantity >= Decimal::ZERO
+            && price > Decimal::ZERO
+            && rules.is_dust(balance.quantity, price)
+            && (saved.position_quantity.unwrap_or(0.) - decimal_f64(balance.quantity)?).abs()
+                < 1e-12
+            && (saved.cash - decimal_f64(balance.cash)?).abs() < 1e-7,
+        "BTC position still tradable or snapshot disagrees with ledger; reconcile first"
+    );
+    anyhow::ensure!(
+        can_pair(db).await?,
+        "pause BTC and reconcile pending orders before migration"
+    );
+    Ok(balance)
+}
+
+const CAN_PAIR:&str="EXISTS(SELECT 1 FROM trading_controls WHERE environment='live' AND symbol='BTCUSDT' AND paused=1)
+    AND NOT EXISTS(SELECT 1 FROM live_market_intent)
+    AND NOT EXISTS(SELECT 1 FROM pending_testnet_oco)
+    AND NOT EXISTS(SELECT 1 FROM testnet_reconciling)";
+
+async fn can_pair(db: &Database) -> Result<bool> {
+    Ok(sqlx::query_scalar(&format!("SELECT {CAN_PAIR}"))
+        .fetch_one(&db.pool)
+        .await?)
+}
+
+async fn mark_btc_paired(db: &Database) -> Result<()> {
+    let result=sqlx::query(&format!("UPDATE market_identity SET paired=1 WHERE mode='live' AND symbol='BTCUSDT' AND paired=0 AND {CAN_PAIR}"))
+        .execute(&db.pool).await?;
+    anyhow::ensure!(
+        result.rows_affected() == 1,
+        "BTC pause or identity changed; both databases require inspection"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

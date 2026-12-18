@@ -4,6 +4,8 @@ This runbook deploys the existing **Binance Spot Testnet** mode. It does not ena
 
 The first deployment keeps the Rust API private on `127.0.0.1:3001`. Run the dashboard on your local computer and reach the API through an SSH tunnel instead of exposing either service publicly.
 
+The supplied templates are for fresh two-market deployments. For an existing service, retain the original environment and review the [two-market checklist](#two-market-deployment) before changing markets or budgets.
+
 ## 1. Prepare Ubuntu
 
 Use a supported Ubuntu LTS image, apply updates, confirm time synchronization, and install build/runtime dependencies:
@@ -308,7 +310,7 @@ After deploying to Testnet, run `pause`, verify the health response, restart the
 
 ## Binance Spot live mode
 
-Use [the live environment template](crypto-bot-live.env.example) for preflight. The template uses BTCUSDT and port 3002 alongside the Testnet service. Install it as `/etc/crypto-bot/crypto-bot-live.env` with mode `0600`, owned by root, and fill in the four blank settings there. Use the following preflight command on the server:
+Use [the live environment template](crypto-bot-live.env.example) for preflight. The template runs BTCUSDT and SOLUSDT on port 3002 alongside the Testnet service. Review the [two-market checklist](#two-market-deployment) before initialization. Install it as `/etc/crypto-bot/crypto-bot-live.env` with mode `0600`, owned by root, and fill in the two credential fields there. Verify the total 200 USDT allocation and 50 USDT per-buy cap. Use the following preflight command on the server:
 
 ```bash
 sudo systemd-run --quiet --wait --pipe --collect \
@@ -396,3 +398,27 @@ BASH
 Check for `SQLite integrity: ok`, one live identity row, and the budget and pause state you expect at the backup time. The SQLite budget table keeps its historical name in both modes.
 
 Check the effective live commissions, including fees paid in a third asset, when evaluating results. The ledger preserves fees in their native asset and currently converts only base and quote commissions into quote P&L.
+
+## Two-market deployment
+
+Use a dedicated account and one service for both markets. Keep live trading disabled throughout review. Start with paper and Spot Testnet.
+
+1. Stop any previous bot after reconciling positions, open orders, pending requests and fills. Keep old databases and backups. A fresh live ledger refuses existing bot order history. Use a clean dedicated account or sub-account for a new portfolio. Never discard an existing live database to bypass a check.
+2. For a fresh deployment use the matching environment template, set `BOT_SYMBOLS=BTCUSDT,SOLUSDT`, keep `BOT_SYMBOL=BTCUSDT`, and configure the **total** budget. The 200 USDT example allocates 100 USDT to BTC and 100 USDT to SOL, with a 50 USDT cap per order. Keep existing funded deployments on their original settings. Review the 4h interval, 20/50 periods, fee rate, 0.5% risk per allocation, order cap, drawdown and daily limits. Remove any old 5m stale timeout override. Avoid shell-sourcing an unquoted SQLite URL.
+3. Use the standard database path for the supplied backup units. The sibling file ends in `.solusdt.db`. Install the updated backup script and verify two successful snapshots with the same timestamp. They are separate SQLite snapshots. Restore both with the service stopped and reconcile them against the exchange before resuming.
+4. Run `testnet-check` with Testnet credentials and validate both markets. Run the Testnet service and verify the dashboard against exchange balances, order quantities, protective triggers and actual fills. Verify reconnect, restart, pause and recovery. Manual Testnet buy/sell commands are single-market only.
+5. For a later real-money deployment, follow the live runbook with separate credentials and new paths. `live-check` validates each symbol with a non-executing test order. It does not verify a completed trade or OCO lifecycle. The live service requires the existing explicit real-order opt-in and starts a fresh portfolio paused. Check both records in `control-status`, `/api/portfolio` and `/api/health` before authorizing entries. If either market has unknown state or funds are missing, keep entries paused.
+
+The wallet check reserves each market's recorded cash. Do not withdraw, manually trade or run another bot against the same allocation. A changed budget, missing sibling, mismatched identity or inadequate startup funding stops initialization. Pause and resume are separate writes per market. Confirm both after each operation. Review both symbol-specific databases when auditing a portfolio.
+
+### Existing live BTC account with a 100 USDT allocation
+
+The explicit `prepare-live-portfolio` command supports the specific transition from one BTC allocation to two equal allocations while retaining the original account. The existing BTC ledger must have exactly half of the new total as its original capital. With `BOT_LIVE_BUDGET=200`, BTC keeps its actual cash, dust, P&L, fills, drawdown peak and halts. SOL receives 100 USDT during startup. Budget configuration does not transfer funds. Ensure Binance has enough free USDT for recorded BTC cash plus 100. Keep the same live key and database path.
+
+Use `sudo bash deploy/upgrade-live-portfolio.sh PHASE` from the tested build directory. Review the script, service paths and current limits first. Run each phase separately. Stop on any error.
+
+1. `stage` expects the standard live service, binary, environment, backup script, SQLite path and port 3002. It installs an isolated candidate binary and creates a root-only candidate environment from your current settings. It sets a total budget of 200, a 50 USDT buy cap, D on 4h with 20/50, risk 0.005 per allocation and execution disabled. It runs both non-executing order checks. Review the candidate without sharing credentials.
+2. `pause` pauses the old BTC bot. Check positions and open orders on Binance. Allow any position to exit under its existing protection. Do not cancel protection to force a migration.
+3. `migrate` requires a healthy paused bot. It rehearses on an online SQLite copy, stops the old bot, saves the old binary, environment, backup script and an integrity-checked database snapshot, then repeats the checks on the original. It refuses tradable positions, unsettled orders, pending fills, inadequate funding and incompatible ledgers. It preserves the original BTC ledger and creates a paused SOL database. It installs a live-only systemd executable override and the updated backup script and units. The service remains stopped with execution disabled. Keep the backup path printed by the script. Treat the rehearsal directory and backups as private.
+4. Only after review, set the real-order opt-in in the installed live environment, then run `start-paused` and `verify`. Verify checks both markets and runs the backup service. Compare the exchange, the two ledgers, risk controls, balances, fees and backup files. A pause blocks buys while reconciliation and protective exits continue.
+5. `resume` permits real entries on both markets after repeating the readiness checks. `pause-both` blocks new entries. Confirm the result on both markets. After a partial failure, do not rerun migration blindly or restore an older snapshot over newer fills. Inspect the service, exchange orders, logs and both ledgers first.

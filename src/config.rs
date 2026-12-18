@@ -36,6 +36,8 @@ pub struct Config {
     pub testnet_budget: Option<f64>,
     pub position_fraction: f64,
     pub fee_rate: f64,
+    pub slippage: f64,
+    pub paired: bool,
     pub stop_loss: f64,
     pub take_profit: f64,
     pub rest_base: String,
@@ -46,6 +48,7 @@ pub struct Config {
     pub testnet_api_key: Option<String>,
     pub testnet_secret_key: Option<String>,
     pub max_order_quote: f64,
+    pub sim_min_quote: f64,
     pub max_daily_loss_quote: f64,
     pub max_drawdown: f64,
     pub max_entries_per_day: i64,
@@ -86,7 +89,9 @@ impl Config {
                 "sqlite://crypto_bot_testnet.db?mode=rwc",
             ),
         };
-        let interval = env::var("BOT_INTERVAL").unwrap_or_else(|_| "5m".into());
+        let portfolio = env::var_os("BOT_SYMBOLS").is_some();
+        let interval =
+            env::var("BOT_INTERVAL").unwrap_or_else(|_| if portfolio { "4h" } else { "5m" }.into());
         let default_stale_data_seconds = interval_seconds(&interval)? * 3 + 30;
         let config = Self {
             mode,
@@ -97,10 +102,13 @@ impl Config {
             strategy: env::var("BOT_STRATEGY")
                 .unwrap_or_else(|_| "D".into())
                 .parse()?,
-            risk_per_trade: env_value("BOT_RISK_PER_TRADE", 0.01)?,
+            risk_per_trade: env_value("BOT_RISK_PER_TRADE", if portfolio { 0.005 } else { 0.01 })?,
             fast_ema: env_value("BOT_FAST_EMA", 20)?,
             slow_ema: env_value("BOT_SLOW_EMA", 50)?,
-            starting_cash: env_value("BOT_STARTING_CASH", 10_000.0)?,
+            starting_cash: env_value(
+                "BOT_STARTING_CASH",
+                if portfolio { 200.0 } else { 10_000.0 },
+            )?,
             live_budget: optional_secret("BOT_LIVE_BUDGET")?
                 .map(|s| s.parse().context("invalid BOT_LIVE_BUDGET"))
                 .transpose()?,
@@ -114,6 +122,8 @@ impl Config {
                 .transpose()?,
             position_fraction: env_value("BOT_POSITION_FRACTION", 0.25)?,
             fee_rate: env_value("BOT_FEE_RATE", 0.001)?,
+            slippage: env_value("BOT_SLIPPAGE", 0.0002)?,
+            paired: false,
             stop_loss: env_value("BOT_STOP_LOSS", 0.02)?,
             take_profit: env_value("BOT_TAKE_PROFIT", 0.04)?,
             rest_base: endpoint_env(mode, "REST", default_rest),
@@ -128,7 +138,8 @@ impl Config {
             backtest_limit: env_value("BOT_BACKTEST_LIMIT", 500)?,
             testnet_api_key: optional_secret("BINANCE_TESTNET_API_KEY")?,
             testnet_secret_key: optional_secret("BINANCE_TESTNET_SECRET_KEY")?,
-            max_order_quote: env_value("BOT_MAX_ORDER_QUOTE", 25.0)?,
+            sim_min_quote: env_value("BOT_SIM_MIN_QUOTE", 5.)?,
+            max_order_quote: env_value("BOT_MAX_ORDER_QUOTE", if portfolio { 50.0 } else { 25.0 })?,
             max_drawdown: env_value("BOT_MAX_DRAWDOWN", 0.05)?,
             max_daily_loss_quote: env_value("BOT_MAX_DAILY_LOSS_QUOTE", 10.0)?,
             max_entries_per_day: env_value("BOT_MAX_ENTRIES_PER_DAY", 10)?,
@@ -184,10 +195,14 @@ impl Config {
         validate_fraction("BOT_RISK_PER_TRADE", self.risk_per_trade, false)?;
         validate_fraction("BOT_POSITION_FRACTION", self.position_fraction, false)?;
         validate_fraction("BOT_FEE_RATE", self.fee_rate, true)?;
+        validate_fraction("BOT_SLIPPAGE", self.slippage, true)?;
         validate_fraction("BOT_STOP_LOSS", self.stop_loss, false)?;
         validate_fraction("BOT_TAKE_PROFIT", self.take_profit, false)?;
-        if !(self.warmup() + 2..=1_000).contains(&self.backtest_limit) {
-            bail!("BOT_BACKTEST_LIMIT must be larger than the indicator warmup and at most 1000");
+        if !(self.warmup() + 2..=1_000_000).contains(&self.backtest_limit) {
+            bail!("BOT_BACKTEST_LIMIT must be at least warmup + 2 and at most 1000000");
+        }
+        if !self.sim_min_quote.is_finite() || self.sim_min_quote < 0.0 {
+            bail!("BOT_SIM_MIN_QUOTE must be finite and nonnegative");
         }
         if !self.max_order_quote.is_finite() || self.max_order_quote <= 0.0 {
             bail!("BOT_MAX_ORDER_QUOTE must be positive");
@@ -244,6 +259,47 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Allocate the total once. Each market owns its ledger, P&L and exits.
+    pub fn markets(mut self, symbols: Option<&str>) -> Result<Vec<Self>> {
+        let Some(symbols) = symbols else {
+            return Ok(vec![self]);
+        };
+        anyhow::ensure!(
+            symbols == "BTCUSDT,SOLUSDT" && self.symbol == "BTCUSDT",
+            "use BOT_SYMBOLS=BTCUSDT,SOLUSDT with BOT_SYMBOL=BTCUSDT, or unset BOT_SYMBOLS for single-symbol mode"
+        );
+        anyhow::ensure!(
+            self.mode != ExecutionMode::Testnet || self.testnet_budget.is_some(),
+            "two-pair Testnet requires a total BOT_TESTNET_BUDGET"
+        );
+        anyhow::ensure!(
+            self.max_entries_per_day >= 2,
+            "two markets require at least two daily entries"
+        );
+        self.paired = true;
+        self.starting_cash /= 2.0;
+        self.testnet_budget = self.testnet_budget.map(|x| x / 2.0);
+        if let Some(total) = self.live_budget {
+            let half = total / rust_decimal::Decimal::TWO;
+            anyhow::ensure!(half + half == total, "live budget cannot be split exactly");
+            self.live_budget = Some(half);
+        }
+        self.max_daily_loss_quote /= 2.0;
+        let daily = self.max_entries_per_day;
+        self.max_entries_per_day = daily - daily / 2;
+        let mut sol = self.clone();
+        sol.max_entries_per_day = daily / 2;
+        sol.symbol = "SOLUSDT".into();
+        let stem = self
+            .database_url
+            .strip_suffix(".db?mode=rwc")
+            .context("two-pair database URL must end in .db?mode=rwc")?;
+        sol.database_url = format!("{stem}.solusdt.db?mode=rwc");
+        self.validate()?;
+        sol.validate()?;
+        Ok(vec![self, sol])
     }
 
     pub fn budget_capital(&self) -> Result<Option<rust_decimal::Decimal>> {
@@ -330,6 +386,8 @@ impl Config {
             testnet_budget: None,
             position_fraction: 0.25,
             fee_rate: 0.001,
+            paired: false,
+            slippage: 0.0,
             stop_loss: 0.02,
             take_profit: 0.04,
             rest_base: "https://api.binance.com".into(),
@@ -340,6 +398,7 @@ impl Config {
             testnet_api_key: None,
             testnet_secret_key: None,
             max_order_quote: 25.0,
+            sim_min_quote: 5.,
             max_daily_loss_quote: 10.0,
             max_drawdown: 0.05,
             max_entries_per_day: 10,
@@ -353,6 +412,14 @@ impl Config {
         }
     }
 
+    pub fn limits(&self) -> crate::database::RiskLimits {
+        crate::database::RiskLimits {
+            max_daily_loss_quote: self.max_daily_loss_quote,
+            max_entries_per_day: self.max_entries_per_day,
+            max_consecutive_losses: self.max_consecutive_losses,
+        }
+    }
+
     pub fn warmup(&self) -> usize {
         if self.strategy == crate::strategy::Variant::A {
             self.slow_ema
@@ -361,12 +428,19 @@ impl Config {
         }
     }
 
+    // A 4h bar may remain the latest for hours, but its entry is time-sensitive.
+    pub fn expired_entry(&self, close: i64, now: i64) -> bool {
+        self.candle_is_stale(close, now)
+            || now.saturating_sub(close) > 60_000
+            || close > now.saturating_add(5000)
+    }
+
     pub fn candle_is_stale(&self, close_time_ms: i64, now_ms: i64) -> bool {
         now_ms.saturating_sub(close_time_ms) > self.stale_data_seconds.saturating_mul(1_000)
     }
 }
 
-fn interval_seconds(interval: &str) -> Result<i64> {
+pub fn interval_seconds(interval: &str) -> Result<i64> {
     if interval == "1M" {
         return Ok(30 * 24 * 60 * 60);
     }
@@ -490,5 +564,34 @@ mod tests {
         let config = Config::default_for_test();
         assert!(!config.candle_is_stale(1_000, 211_000));
         assert!(config.candle_is_stale(1_000, 211_001));
+        assert!(!config.expired_entry(1000, 61000));
+        assert!(config.expired_entry(1000, 61001));
+        assert!(config.expired_entry(10000, 1000));
+    }
+}
+
+#[cfg(test)]
+mod portfolio_tests {
+    use super::*;
+    #[test]
+    fn two_markets_cannot_duplicate_capital_or_daily_limits() {
+        let mut c = Config::default_for_test();
+        c.database_url = "sqlite://test.db?mode=rwc".into();
+        c.mode = ExecutionMode::Testnet;
+        c.max_entries_per_day = 5;
+        c.rest_base = "https://testnet.binance.vision".into();
+        c.ws_base = "wss://stream.testnet.binance.vision/ws".into();
+        let both = Some("BTCUSDT,SOLUSDT");
+        assert!(c.clone().markets(both).is_err());
+        c.testnet_budget = Some(100.);
+        assert!(c.clone().markets(Some("BTCUSDT,BTCUSDT")).is_err());
+        let pair = c.markets(both).unwrap();
+        assert_eq!(pair[1].database_url, "sqlite://test.solusdt.db?mode=rwc");
+        assert_eq!(pair[1].symbol, "SOLUSDT");
+        assert!(
+            pair.iter()
+                .all(|x| x.testnet_budget == Some(50.) && x.max_daily_loss_quote == 5.)
+        );
+        assert_eq!(pair.iter().map(|x| x.max_entries_per_day).sum::<i64>(), 5);
     }
 }

@@ -1,13 +1,35 @@
 # Rust Binance EMA paper-trading system
 
-A local BTC/USDT trading workspace with Binance candle data, a configurable EMA trend strategy, paper execution, Binance Spot Testnet execution, SQLite persistence, a historical backtester, a Rust JSON API, and a React dashboard. Binance Spot live execution is available through an explicit opt-in. See the [live mode runbook](deploy/README.md#binance-spot-live-mode).
+A local BTC/USDT and SOL/USDT trading workspace with Binance candle data, a configurable EMA trend strategy, paper execution, Binance Spot Testnet execution, SQLite persistence, a historical backtester, a Rust JSON API, and a React dashboard. Binance Spot live execution is available through an explicit opt-in. See the [live mode runbook](deploy/README.md#binance-spot-live-mode).
+
+## BTC and SOL in one portfolio
+
+Run this Bash example in a clean shell. It uses paper funds only. The dashboard reads both markets from one API.
+
+```bash
+export BOT_MODE=paper BOT_SYMBOL=BTCUSDT BOT_SYMBOLS=BTCUSDT,SOLUSDT
+export BOT_INTERVAL=4h BOT_FAST_EMA=20 BOT_SLOW_EMA=50 BOT_STRATEGY=D
+export BOT_STARTING_CASH=200 BOT_RISK_PER_TRADE=0.005 BOT_MAX_ORDER_QUOTE=50
+export BOT_FEE_RATE=0.001 BOT_SLIPPAGE=0.0002 BOT_SIM_MIN_QUOTE=5
+export DATABASE_URL='sqlite://crypto_portfolio.db?mode=rwc'
+BOT_BACKTEST_LIMIT=6000 cargo run --locked -- backtest
+cargo run --locked -- bot
+```
+
+The first symbol is BTCUSDT. The bot derives `crypto_portfolio.solusdt.db` alongside the BTC database. Each market owns its cash, position, orders, fills, risk controls and recovery history. Both can be long at once. Leave `BOT_SYMBOLS` unset for the existing single-market mode. The two-market configuration defaults to 4h and 0.5% risk per allocation. Existing single-market defaults remain 5m and 1%. The example files are templates and are not loaded automatically.
+
+- The 200 USDT example assigns 100 to each market at inception. The 50 USDT cap applies to each buy. Two simultaneous positions can use up to 100 USDT in entry notional before fees. The 0.5% risk target starts at 0.50 USDT per market before caps and actual execution costs. Gains and losses stay with that market. There is no periodic rebalancing.
+- Daily loss and entry limits are split, with any odd entry going to BTC. The order cap, consecutive-loss limit, pause state and peak drawdown limit apply separately. A drawdown halt on one market leaves the other running. `pause`, `resume`, `control-status` and `drawdown-reset` address both. Reset affects halted markets only in portfolio mode. Verify both results, since the databases commit separately.
+- Testnet and live require a total budget. New buys serialize through settlement and check backing for both cash balances. Protective exits are independent. Do not run a second bot on the same exchange account.
+- Portfolio startup requires fresh or previously paired databases. Existing live BTC operators can use the [guarded 100 to 200 USDT migration](deploy/README.md#existing-live-btc-account-with-a-100-usdt-allocation). Keep both together for backups and restores. Do not repurpose a single-pair database or switch symbols over an existing position. Read the [deployment checklist](deploy/README.md#two-market-deployment) before moving off paper.
+- `/api/portfolio` returns both market snapshots and entry readiness. `/api/health` summarizes readiness across markets. Use `/api/pairs/SOLUSDT/status` and the same prefix for `health`, `trades`, `equity`, `fills` and `candles`. The original market data routes continue to return BTC in paired mode. The dashboard displays the last recorded stop and target. Check open orders directly on the exchange during outages or recovery.
 
 ## Architecture
 
 ```text
 Binance REST + WebSocket
         ↓
-closed OHLCV candles (default 5m)
+closed OHLCV candles (4h portfolio / 5m single)
         ↓
 Indicators → Strategy trait → EmaTrendStrategy
         ↓
@@ -17,7 +39,7 @@ SQLite ← Rust API ← React dashboard
         ↘ backtester
 ```
 
-Paper trading, Testnet execution, and backtesting share the same strategy. The default is Strategy D: EMA20/50 crossover, close above/below EMA200, RSI14 above/below 50, and volume greater than the mean of the previous 20 candles. Spot execution opens longs and closes them on a confirmed bearish signal; it does not open shorts. Stops are 2×ATR14 and targets 3×ATR14, fixed at entry, with a default risk budget of 1%. Paper mode includes a configurable simulated fee; Testnet mode recovers exact per-fill prices, quantities, and native commission assets from Binance account trade history.
+Paper trading, Testnet execution, and backtesting share the same strategy. The default is Strategy D: EMA20/50 crossover, close above/below EMA200, RSI14 above/below 50, and volume greater than the mean of the previous 20 candles. Spot execution opens longs and closes them on a confirmed bearish signal; it does not open shorts. Stops are 2×ATR14 and targets 3×ATR14, fixed at entry, with risk sized from each allocation. Paper mode includes a configurable simulated fee; Testnet mode recovers exact per-fill prices, quantities, and native commission assets from Binance account trade history.
 
 ## Run locally
 
@@ -67,13 +89,17 @@ BOT_INTERVAL=15m BOT_BACKTEST_LIMIT=1000 cargo run -- backtest-compare
 
 The command prints JSON containing return, ending equity, maximum drawdown, fill count (`trades`), completed round trips (`closed_positions`), win rate, profit factor, average win/loss, and annualized Sharpe (zero risk-free rate). Profit factor is `null` when there are no losses; Sharpe is `null` when return variance is zero. Average loss is negative. Drawdown and Sharpe use candle-close marked equity; open positions remain marked at the end and are excluded from closed-trade statistics.
 
-Signals use closed candles only, after indicator warmup, and duplicate/out-of-order stream candles are ignored. EMAs are seeded with the first close; RSI/ATR use Wilder smoothing seeded by the first 14 changes/true ranges. Backtests execute signals at the **next candle open** with no future-bar inputs. Stops/targets inspect OHLC: gaps fill at the open, otherwise at the touched level; if both levels are touched, the stop wins. Fees include both sides. Slippage, spread and intrabar paths are not modeled. Paper streaming enters at the confirmed close and evaluates protection on subsequent closed OHLC bars; Testnet uses exchange-hosted OCO protection.
+Signals use closed candles only, after indicator warmup, and duplicate/out-of-order stream candles are ignored. EMAs are seeded with the first close; RSI/ATR use Wilder smoothing seeded by the first 14 changes/true ranges. Backtests execute signals at the **next candle open** with no future-bar inputs. Stops/targets inspect OHLC: gaps fill at the open, otherwise at the touched level; if both levels are touched, the stop wins. Fees include both sides. Simulations apply adverse slippage on both fills. Spread, exchange step sizes, partial fills and intrabar paths are not modeled. Paper streaming enters at the confirmed close and evaluates protection on subsequent closed OHLC bars; Testnet uses exchange-hosted OCO protection.
 
 D sizes by risk divided by stop distance plus estimated round-trip fees, capped at available cash (no leverage). Testnet also applies `BOT_MAX_ORDER_QUOTE`, exchange filters, and existing circuit breakers. Its ATR distances are converted to entry-relative percentages at the signal price and anchored to the actual fill price, then rounded to exchange ticks. Gaps, slippage, actual commissions and rounding can make realized loss exceed the requested risk. Paper stop/target levels and entry fees persist across restart; Testnet protection parameters persist before order submission and are reused during OCO recovery. Older paper positions without saved ATR levels retain the legacy percentage stops.
 
 D deliberately bundles volume, ATR exits and risk sizing; A–D comparisons do not isolate those three effects from one another. Scoring and RSI 30–70 bounds are not enabled. These are testable rules, not evidence of improved returns.
 
- Binance's single kline request is limited to 1,000 candles, so `BOT_BACKTEST_LIMIT` must be at most 1,000.
+History is paginated in requests of up to 1,000 candles. `BOT_BACKTEST_LIMIT` includes warmup and accepts up to 1,000,000. Histories must be continuous and aligned. The combined return and drawdown use the sum of simultaneous account values. Each run starts flat with `BOT_STARTING_CASH` split between markets, regardless of the exchange budget. Set that simulation total to match the capital under consideration.
+
+Paper and backtest orders use `BOT_MAX_ORDER_QUOTE`, a simulated minimum protective exit value (`BOT_SIM_MIN_QUOTE`, default 5) and adverse slippage per side (`BOT_SLIPPAGE`, default 0.0002). D skips entries whose target cannot cover modeled fees and slippage. Exchange execution checks actual symbol rules and estimates the sellable amount before buying. Actual fees and slippage may differ. Backtests model daily limits and latch the drawdown halt without automatic resets. The report includes fee totals, net expectancy per closed trade, halt time and an equal-weight buy-and-hold comparison. An open position remains marked at the last close.
+
+The stream repairs gaps before evaluating the next candle. Historical signals cannot place exchange orders. The bot rejects entries over 60 seconds late even when the last completed candle is still fresh for dashboard monitoring.
 
 ## Automated fault/recovery harness
 

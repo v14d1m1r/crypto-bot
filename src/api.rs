@@ -21,27 +21,103 @@ struct ApiState {
 type SharedState = Arc<ApiState>;
 type ApiResult = Result<Json<Value>, (StatusCode, String)>;
 
-pub async fn serve(database: Database, config: Config) -> Result<()> {
-    let address = config.api_address.clone();
-    let allowed_origin = config.cors_origin.parse::<HeaderValue>()?;
-    let state = Arc::new(ApiState { database, config });
+pub async fn server(
+    markets: Vec<(Database, Config)>,
+    read_only: bool,
+) -> Result<impl Future<Output = Result<()>>> {
+    let address = markets[0].1.api_address.clone();
+    let allowed_origin = markets[0].1.cors_origin.parse::<HeaderValue>()?;
+    let states: Vec<_> = markets
+        .into_iter()
+        .map(|(database, config)| Arc::new(ApiState { database, config }))
+        .collect();
     let cors = CorsLayer::new()
         .allow_origin(allowed_origin)
         .allow_methods([Method::GET])
         .allow_headers([header::CONTENT_TYPE]);
-    let app = Router::new()
-        .route("/api/health", get(health))
-        .route("/api/status", get(status))
-        .route("/api/trades", get(trades))
-        .route("/api/fills", get(fills))
-        .route("/api/equity", get(equity))
-        .route("/api/candles", get(candles))
-        .layer(cors)
-        .with_state(state);
+    let routes = |state: SharedState| {
+        Router::new()
+            .route("/status", get(status))
+            .route("/trades", get(trades))
+            .route("/fills", get(fills))
+            .route("/equity", get(equity))
+            .route("/candles", get(candles))
+            .with_state(state)
+    };
+    let mut app = Router::new().nest("/api", routes(states[0].clone()));
+    for state in &states {
+        let market = state.clone();
+        app = app.nest(
+            &format!("/api/pairs/{}", state.config.symbol),
+            routes(state.clone()).route("/health", get(move || checked_health(market, read_only))),
+        );
+    }
+    let checks = states.clone();
+    let app = app
+        .route(
+            "/api/health",
+            get(move || portfolio_health(checks, read_only)),
+        )
+        .route("/api/portfolio", get(move || portfolio(states, read_only)))
+        .layer(cors);
     let listener = tokio::net::TcpListener::bind(&address).await?;
-    info!(%address, "dashboard API listening");
-    axum::serve(listener, app).await?;
-    Ok(())
+    info!(%address,"dashboard API bound");
+    Ok(async move {
+        axum::serve(listener, app).await?;
+        anyhow::bail!("dashboard API stopped unexpectedly")
+    })
+}
+
+async fn checked_health(state: SharedState, read_only: bool) -> (StatusCode, Json<Value>) {
+    let connected = state
+        .database
+        .stream_connected
+        .load(std::sync::atomic::Ordering::Acquire);
+    let (mut code, Json(mut value)) = health(State(state)).await;
+    if read_only || !connected {
+        value["ready_for_entries"] = json!(false);
+        if read_only {
+            value["reason"] = json!("read-only API");
+        } else {
+            code = StatusCode::SERVICE_UNAVAILABLE;
+            value["ok"] = json!(false);
+            value["reason"] = json!("stream disconnected or synchronizing");
+        }
+    }
+    (code, Json(value))
+}
+
+async fn portfolio_health(states: Vec<SharedState>, read_only: bool) -> (StatusCode, Json<Value>) {
+    let mut results = Vec::new();
+    let mut code = StatusCode::OK;
+    for state in states {
+        let symbol = state.config.symbol.clone();
+        let (status, Json(mut value)) = checked_health(state, read_only).await;
+        if !status.is_success() {
+            code = status;
+        }
+        value["symbol"] = json!(symbol);
+        results.push(value);
+    }
+    if results.len() == 1 {
+        return (code, Json(results.remove(0)));
+    }
+    let ready = results.iter().all(|v| v["ready_for_entries"] == true);
+    (
+        code,
+        Json(json!({"ok":code.is_success(),"ready_for_entries":ready,"markets":results})),
+    )
+}
+
+async fn portfolio(states: Vec<SharedState>, read_only: bool) -> ApiResult {
+    let mut markets = Vec::new();
+    for state in states {
+        let Json(mut value) = status(State(state.clone())).await?;
+        let (_, Json(check)) = checked_health(state, read_only).await;
+        value["health"] = check;
+        markets.push(value);
+    }
+    Ok(Json(json!({"markets":markets,"read_only":read_only})))
 }
 
 fn unavailable(reason: &str) -> (StatusCode, Json<Value>) {
@@ -170,7 +246,19 @@ async fn status(State(state): State<SharedState>) -> ApiResult {
         .trading_control(&environment, &state.config.symbol)
         .await
         .map_err(internal)?;
+    let levels = state
+        .database
+        .load_trader_state()
+        .await
+        .map_err(internal)?
+        .filter(|p| p.position_quantity.is_some())
+        .and_then(|p| p.stop.zip(p.target))
+        .map(|(stop, target)| json!({"stop":stop,"target":target}));
+    let stats:(i64,f64,Option<f64>,f64,f64) = sqlx::query_as("SELECT COUNT(CASE WHEN side='SELL' THEN 1 END), TOTAL(fee), AVG(CASE WHEN side='SELL' THEN realized_pnl END), TOTAL(max(0.0,realized_pnl)), TOTAL(max(0.0,-realized_pnl)) FROM trades WHERE symbol=? AND timestamp>=?")
+        .bind(&state.config.symbol).bind(budget.as_ref().map_or(0,|b|b.started_at)).fetch_one(&state.database.pool).await.map_err(|e|internal(e.into()))?;
     Ok(Json(json!({
+        "levels":levels,
+        "stats":{"closed":stats.0,"fees":stats.1,"expectancy":stats.2,"profit_factor":(stats.4>0.).then(||stats.3/stats.4)},
         "bot": status,
         "risk": risk,
         "control": control,
@@ -180,6 +268,8 @@ async fn status(State(state): State<SharedState>) -> ApiResult {
             "fast_ema": state.config.fast_ema, "slow_ema": state.config.slow_ema,
             "starting_cash": starting_cash, "mode": environment,
             "position_fraction": state.config.position_fraction,
+            "fee_rate": state.config.fee_rate, "slippage": state.config.slippage,
+            "stop_loss":state.config.stop_loss, "take_profit":state.config.take_profit,
             "max_order_quote": state.config.max_order_quote,
             "max_daily_loss_quote": state.config.max_daily_loss_quote,
             "max_drawdown": state.config.max_drawdown,
@@ -446,5 +536,27 @@ mod tests {
         let (status, body) = health(State(state)).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body.0["reason"], "market data is stale");
+    }
+}
+
+#[cfg(test)]
+mod portfolio_tests {
+    use super::*;
+    #[tokio::test]
+    async fn empty_portfolio_shows_both_markets_without_making_up_balances() {
+        let mut states = Vec::new();
+        for symbol in ["BTCUSDT", "SOLUSDT"] {
+            let mut config = Config::default_for_test();
+            config.symbol = symbol.into();
+            let database = Database::connect("sqlite::memory:").await.unwrap();
+            states.push(Arc::new(ApiState { database, config }));
+        }
+        let result = portfolio(states, false).await.unwrap().0;
+        assert_eq!(result["markets"][1]["config"]["symbol"], "SOLUSDT");
+        for m in result["markets"].as_array().unwrap() {
+            assert!(m["bot"].is_null());
+            assert_eq!(m["stats"]["fees"], 0.0);
+            assert_eq!(m["health"]["ready_for_entries"], false);
+        }
     }
 }

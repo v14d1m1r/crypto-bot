@@ -11,3 +11,17 @@
 .statistics{display:flex;gap:10px 26px;flex-wrap:wrap}
 .grid>*{min-width:0}.risk-row div{padding:16px 10px;min-width:0;overflow-wrap:anywhere}
 @media(max-width:520px){.pairs button{flex-basis:100%}.connection{letter-spacing:0}.brand{gap:6px}.metrics article{min-height:100px;padding:18px}}
+
+.checks {margin-top:16px;padding:24px}
+.checks .panel-head {gap:12px;flex-wrap:wrap;align-items:flex-end}
+.checks time,.check-note,.check-cell p {font:12px/1.55 monospace;color:#a4ada1}
+.checks-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:1px;margin-top:20px;background:var(--line);border:1px solid var(--line)}
+.check-cell {padding:17px;background:var(--panel);min-width:0;overflow-wrap:anywhere}
+.check-cell>div {display:flex;flex-wrap:wrap;justify-content:space-between;gap:6px;font-size:13px}
+.check-cell b {font:700 11px monospace;text-transform:uppercase}
+.check-cell .met {color:var(--lime)}
+.check-cell .waiting {color:#ffac87}
+.check-cell strong {display:block;margin:14px 0 4px;font:500 16px monospace}
+.check-note {margin-top:15px}
+.check-note b {color:var(--ink)}
+@media(max-width:600px){.checks{padding:16px}.check-cell{padding:14px}}

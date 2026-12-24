@@ -32,43 +32,80 @@ impl std::str::FromStr for Variant {
     }
 }
 
-pub trait Strategy {
-    fn evaluate(&self, current: &MarketContext, previous: &MarketContext) -> Option<Signal>;
+/// The same comparisons drive decisions, the dashboard and crossover alerts.
+/// None means that the active strategy does not require this filter.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct EntryChecks {
+    pub close_time: i64,
+    pub close: f64,
+    pub fast: f64,
+    pub slow: f64,
+    pub ema200: f64,
+    pub rsi14: Option<f64>,
+    pub volume: f64,
+    pub avg_volume20: Option<f64>,
+    pub bullish_cross: bool,
+    pub trend_ok: Option<bool>,
+    pub rsi_ok: Option<bool>,
+    pub volume_ok: Option<bool>,
+}
+impl EntryChecks {
+    fn new(variant: Variant, c: &MarketContext, p: &MarketContext) -> Self {
+        Self {
+            close_time: c.candle.close_time,
+            close: c.candle.close,
+            fast: c.fast,
+            slow: c.slow,
+            ema200: c.ema200,
+            rsi14: c.rsi14.is_finite().then_some(c.rsi14),
+            volume: c.candle.volume,
+            avg_volume20: c.avg_volume20.is_finite().then_some(c.avg_volume20),
+            bullish_cross: p.fast <= p.slow && c.fast > c.slow,
+            trend_ok: (variant != Variant::A).then_some(c.candle.close > c.ema200),
+            rsi_ok: matches!(variant, Variant::C | Variant::D).then_some(c.rsi14 > 50.0),
+            volume_ok: (variant == Variant::D)
+                .then_some(c.avg_volume20.is_finite() && c.candle.volume > c.avg_volume20),
+        }
+    }
+
+    pub fn confirmed(&self) -> bool {
+        self.trend_ok != Some(false) && self.rsi_ok != Some(false) && self.volume_ok != Some(false)
+    }
+
+    pub fn failures(&self) -> Vec<&'static str> {
+        [
+            (self.trend_ok, "Close did not exceed EMA200"),
+            (self.rsi_ok, "RSI14 did not exceed 50"),
+            (
+                self.volume_ok,
+                "Volume did not exceed the prior 20-bar average",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(passed, reason)| (passed == Some(false)).then_some(reason))
+        .collect()
+    }
 }
 
 pub struct EmaTrendStrategy {
     pub variant: Variant,
 }
-impl Strategy for EmaTrendStrategy {
-    fn evaluate(&self, c: &MarketContext, p: &MarketContext) -> Option<Signal> {
-        let side = if p.fast <= p.slow && c.fast > c.slow {
-            Signal::Buy
-        } else if p.fast >= p.slow && c.fast < c.slow {
-            Signal::Sell
+impl EmaTrendStrategy {
+    fn evaluate(&self, c: &MarketContext, p: &MarketContext) -> (Option<Signal>, EntryChecks) {
+        let checks = EntryChecks::new(self.variant, c, p);
+        let signal = if checks.bullish_cross && checks.confirmed() {
+            Some(Signal::Buy)
+        } else if p.fast >= p.slow
+            && c.fast < c.slow
+            && (self.variant == Variant::A || c.candle.close < c.ema200)
+            && (!matches!(self.variant, Variant::C | Variant::D) || c.rsi14 < 50.)
+            && checks.volume_ok != Some(false)
+        {
+            Some(Signal::Sell)
         } else {
-            return None;
+            None
         };
-        let long = side == Signal::Buy;
-        if self.variant != Variant::A
-            && !(if long {
-                c.candle.close > c.ema200
-            } else {
-                c.candle.close < c.ema200
-            })
-        {
-            return None;
-        }
-        if matches!(self.variant, Variant::C | Variant::D)
-            && !(if long { c.rsi14 > 50.0 } else { c.rsi14 < 50.0 })
-        {
-            return None;
-        }
-        if self.variant == Variant::D
-            && (!c.avg_volume20.is_finite() || c.candle.volume <= c.avg_volume20)
-        {
-            return None;
-        }
-        Some(side)
+        (signal, checks)
     }
 }
 
@@ -76,6 +113,7 @@ pub struct StrategyEngine {
     indicators: Indicators,
     strategy: EmaTrendStrategy,
     previous: Option<MarketContext>,
+    pub checks: Option<EntryChecks>,
     samples: usize,
     warmup: usize,
 }
@@ -90,6 +128,7 @@ impl StrategyEngine {
                 variant: config.strategy,
             },
             previous: None,
+            checks: None,
             samples: 0,
             warmup: config.warmup(),
         })
@@ -115,9 +154,9 @@ impl StrategyEngine {
         }
         let current = self.indicators.update(candle);
         let signal = if self.samples >= self.warmup {
-            self.previous
-                .as_ref()
-                .and_then(|p| self.strategy.evaluate(&current, p))
+            let (signal, checks) = self.strategy.evaluate(&current, self.previous.as_ref()?);
+            self.checks = Some(checks);
+            signal
         } else {
             None
         };
@@ -161,7 +200,7 @@ mod tests {
     fn each_filter_blocks_its_layer() {
         let p = context(99.0, 101.0);
         let mut c = context(101.0, 101.0);
-        let evaluate = |variant, c: &MarketContext| EmaTrendStrategy { variant }.evaluate(c, &p);
+        let evaluate = |variant, c: &MarketContext| EmaTrendStrategy { variant }.evaluate(c, &p).0;
         assert_eq!(evaluate(Variant::D, &c), Some(Signal::Buy));
         c.ema200 = 102.0;
         assert_eq!(evaluate(Variant::A, &c), Some(Signal::Buy));
@@ -179,7 +218,8 @@ mod tests {
             EmaTrendStrategy {
                 variant: Variant::D
             }
-            .evaluate(&c, &c),
+            .evaluate(&c, &c)
+            .0,
             None
         );
     }
@@ -192,7 +232,8 @@ mod tests {
             EmaTrendStrategy {
                 variant: Variant::D
             }
-            .evaluate(&c, &p),
+            .evaluate(&c, &p)
+            .0,
             Some(Signal::Sell)
         );
         c.rsi14 = 50.0;
@@ -200,7 +241,8 @@ mod tests {
             EmaTrendStrategy {
                 variant: Variant::D
             }
-            .evaluate(&c, &p),
+            .evaluate(&c, &p)
+            .0,
             None
         );
     }

@@ -257,6 +257,7 @@ async fn status(State(state): State<SharedState>) -> ApiResult {
     let stats:(i64,f64,Option<f64>,f64,f64) = sqlx::query_as("SELECT COUNT(CASE WHEN side='SELL' THEN 1 END), TOTAL(fee), AVG(CASE WHEN side='SELL' THEN realized_pnl END), TOTAL(max(0.0,realized_pnl)), TOTAL(max(0.0,-realized_pnl)) FROM trades WHERE symbol=? AND timestamp>=?")
         .bind(&state.config.symbol).bind(budget.as_ref().map_or(0,|b|b.started_at)).fetch_one(&state.database.pool).await.map_err(|e|internal(e.into()))?;
     Ok(Json(json!({
+        "diagnostics": state.database.diagnostics.borrow().clone(),
         "levels":levels,
         "stats":{"closed":stats.0,"fees":stats.1,"expectancy":stats.2,"profit_factor":(stats.4>0.).then(||stats.3/stats.4)},
         "bot": status,

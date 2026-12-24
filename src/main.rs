@@ -7,6 +7,8 @@ mod controls;
 mod database;
 #[cfg(test)]
 mod deployment_tests;
+mod diagnostics;
+mod entry_study;
 mod indicators;
 mod risk;
 mod shutdown;
@@ -45,6 +47,7 @@ async fn main() -> Result<()> {
         })?;
     let markets = config.markets(symbols.as_deref())?;
     match command.as_str() {
+        "backtest-entries" => return entry_study::command(markets).await,
         "prepare-live-portfolio" => return testnet::prepare_live_portfolio(&markets).await,
         "bot" | "serve" => return run_portfolio(markets, command == "serve").await,
         "backtest" | "backtest-compare" => {
@@ -84,7 +87,7 @@ async fn main() -> Result<()> {
             "testnet-sell" => testnet::TestnetTrader::manual(&config, strategy::Signal::Sell).await,
             _ => {
                 anyhow::bail!(
-                    "unknown command '{command}'; use bot, prepare-live-portfolio, pause, resume, control-status, drawdown-reset, backtest, backtest-compare, serve, live-check, testnet-check, testnet-buy, testnet-sell, or telegram-check"
+                    "unknown command '{command}'; use bot, prepare-live-portfolio, pause, resume, control-status, drawdown-reset, backtest, backtest-compare, backtest-entries, serve, live-check, testnet-check, testnet-buy, testnet-sell, or telegram-check"
                 )
             }
         }?;
@@ -184,6 +187,7 @@ async fn run_paper_bot(
 
     let mut strategy = StrategyEngine::new(&config)?;
     strategy.seed(&history);
+    diagnostics::publish(&database, &config, &strategy, None);
     let saved_state = database.load_trader_state().await?.unwrap_or(TraderState {
         entry_fee: None,
         stop: None,
@@ -316,6 +320,7 @@ async fn run_spot_bot(
         "starting Binance Spot bot");
     let mut strategy = StrategyEngine::new(&config)?;
     strategy.seed(&history);
+    diagnostics::publish(&database, &config, &strategy, None);
     trader
         .send_alert(&format!(
             "CRUX {alert_mode} STARTED\nSymbol: {}\nInterval: {}\nEMA: {}/{}",

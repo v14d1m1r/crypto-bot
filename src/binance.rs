@@ -305,6 +305,7 @@ pub async fn run_stream(
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)?
                             .as_millis() as i64;
+                        crate::diagnostics::publish(database, config, strategy, Some((alerts,now)));
                         let stale_entry = config.expired_entry(candle.close_time, now)
                             && signal == Some(crate::strategy::Signal::Buy)
                             && trader.state().position_quantity.is_none();

@@ -1950,6 +1950,7 @@ pub async fn run_stream(
                     for bar in &missed {database.record_candle(&config.symbol,&config.interval,bar).await?;}
                     strategy.seed(&missed);
                     let mut signal = strategy.on_candle(&candle);
+                    crate::diagnostics::publish(database, config, strategy, Some((&trader.alerts,now_ms()?)));
                     let mut execution_config = config.clone();
                     if config.strategy == crate::strategy::Variant::D {
                         if let Some(plan) = strategy.atr().and_then(|atr| crate::risk::RiskManager::plan(

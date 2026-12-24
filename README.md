@@ -66,7 +66,17 @@ For a hardened Binance Spot Testnet deployment on Linode, including `systemd`, p
 
 SQLite data is stored in `crypto_bot.db`. Restarting the bot restores paper cash and an open position. Delete or rename that file only when you intentionally want a fresh paper account.
 
+## Entry diagnostics
+
+The dashboard's **Entry checks** panel shows each selected market's latest closed candle, EMA values, fresh bullish crossover, EMA200 trend, RSI14 and relative volume. A bullish EMA alignment alone does not count as a new cross. Strategy filters are separate from entry permission, open positions, order sizing and exchange checks. Confirm actual executions in Recent trades.
+
+The running bot publishes `diagnostics` in `/api/portfolio` and the per-market status endpoints. Startup history is labeled. The last rejected crossover is held in memory for each market and clears on restart. The standalone read-only server and older versions may have no snapshot. A filter rejection is also logged as `bullish crossover rejected`.
+
+With existing Telegram credentials configured, paper, Testnet and live streams report fresh bullish crosses that fail strategy filters. Each notification identifies the mode, symbol, interval and failed checks. Startup, repaired gaps, duplicate bars and expired signals send no rejection notifications. Execution failures and account blocks are separate from strategy filter rejections. See [Telegram setup](#telegram-operational-alerts).
+
 ## Backtest
+
+See the [entry comparison and reproduction commands](ENTRY-STUDY.md) for the paper-only `backtest-entries` command. It compares the standard 4h and 1h rules, delayed confirmation and an hourly entry with a 4h trend check. Running the comparison cannot change the live strategy.
 
 Run the strategy against the latest Binance candles:
 

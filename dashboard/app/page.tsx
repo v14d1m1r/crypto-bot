@@ -8,7 +8,14 @@ type Config = {
   mode:'paper'|'testnet'|'live'; strategy:string; risk_per_trade:number; position_fraction:number;
   max_order_quote:number; max_drawdown:number; fee_rate:number; stop_loss:number; take_profit:number;
 };
+type EntrySnapshot = {
+  close_time:number; close:number; fast:number; slow:number; ema200:number;
+  rsi14:number|null; volume:number; avg_volume20:number|null;
+  bullish_cross:boolean; trend_ok:boolean|null; rsi_ok:boolean|null; volume_ok:boolean|null;
+  historical:boolean; last_rejection:{close_time:number; reasons:string[]}|null;
+};
 type Market = {
+  diagnostics?:EntrySnapshot|null;
   bot:BotStatus|null; config:Config;
   health:{ready_for_entries:boolean; reason:string|null};
   control:{drawdown:number; paused:boolean; drawdown_halted:boolean}|null;
@@ -52,6 +59,51 @@ function LineChart({ values, color, label }:{ values:number[]; color:string; lab
     draw(); const observer=new ResizeObserver(draw);observer.observe(canvas);return()=>observer.disconnect();
   }, [values,color]);
   return <canvas ref={canvasRef} className="chart" role="img" aria-label={label}/>;
+}
+
+function EntryPanel({market, online}:{market:Market; online:boolean}) {
+  const {diagnostics:d, config, health} = market;
+  const title = 'Entry checks · ' + pairName(config.symbol);
+  if (!d) return <section className="panel checks">
+    <div className="panel-head"><h2>{title}</h2></div>
+    <p className="check-note">No indicator snapshot available. Check the bot connection and version.</p>
+  </section>;
+  const rejected = [d.trend_ok,d.rsi_ok,d.volume_ok].includes(false);
+  const decision = !d.bullish_cross ? 'Waiting for a fresh bullish crossover'
+    : rejected ? 'Crossover rejected by filters' : 'Entry filters passed';
+  const average = d.avg_volume20;
+  const ratio = average && average>0 ? amount(d.volume/average,2)+'× average' : 'Ratio unavailable';
+  const rows = [
+    {label:'Fresh crossover',passed:d.bullish_cross,
+      value:'EMA '+config.fast_ema+' · '+amount(d.fast),
+      detail:'EMA '+config.slow_ema+' · '+amount(d.slow)},
+    {label:'Long-term trend',passed:d.trend_ok,
+      value:'Close · '+amount(d.close),detail:'Must exceed EMA200 · '+amount(d.ema200)},
+    {label:'Momentum',passed:d.rsi_ok,
+      value:'RSI14 · '+amount(d.rsi14),detail:'Must exceed 50'},
+    {label:'Volume',passed:d.volume_ok,value:ratio,
+      detail:amount(d.volume)+' vs '+amount(average)+' · prior 20 bars'}
+  ].filter(row=>row.passed!==null);
+  const stamp = (ms:number) => new Date(ms).toLocaleString();
+  return <section className="panel checks" aria-label={title}>
+    <div className="panel-head">
+      <div><small>{title.toUpperCase()} · {config.interval}</small><h2>{decision}</h2></div>
+      <time dateTime={new Date(d.close_time).toISOString()}>{d.historical?'Startup history':'Closed candle'} · {stamp(d.close_time)}</time>
+    </div>
+    <div className="checks-grid">
+      {rows.map(row=><div key={row.label} className="check-cell">
+        <div><span>{row.label}</span><b className={row.passed?'met':'waiting'}>{row.passed?'✓ Met':'– Unmet'}</b></div>
+        <strong>{row.value}</strong><p>{row.detail}</p>
+      </div>)}
+    </div>
+    {d.last_rejection&&<p className="check-note"><b>Last rejected crossover · {stamp(d.last_rejection.close_time)}</b>
+      {' — '}{d.last_rejection.reasons.join('. ')}.</p>}
+    {(!online||!health.ready_for_entries||d.historical||d.bullish_cross&&!rejected)&&
+      <p className="check-note">{!online?'Offline. Showing the last snapshot.':
+        !health.ready_for_entries?'Entries blocked — '+(health.reason??'check service health'):
+        d.historical?'Startup history is for indicator warmup only.':
+        'A signal still requires risk, position and exchange checks. Confirm fills in Recent trades.'}</p>}
+  </section>;
 }
 
 export default function Home() {
@@ -130,6 +182,7 @@ export default function Home() {
       <article><label>POSITION</label><strong>{!bot?'—':bot.position_quantity?bot.position_quantity.toFixed(6):'FLAT'}</strong><span>{bot?.entry_price?'Entry '+amount(bot.entry_price):atr?percent(config.risk_per_trade)+' planned risk':percent(config.position_fraction)+' allocation'}</span></article>
       <article><label>DRAWDOWN</label><strong>{control?percent(control.drawdown):'—'}</strong><span>Limit {percent(config.max_drawdown)}</span></article>
     </section>
+    <EntryPanel market={current} online={online===true}/>
     <section className="grid">
       <article className="panel performance">
         <div className="panel-head"><div><small>{name} · USDT</small><h2>Equity curve</h2></div><span>{equity.length} SAMPLES</span></div>

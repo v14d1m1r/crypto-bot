@@ -74,21 +74,7 @@ pub async fn command(mut markets: Vec<Config>, compare: bool) -> Result<()> {
             market.strategy = variant;
             reports.push(run_after_warmup(market, bars, warmup)?);
         }
-        if reports.len() == 1 {
-            results.push(serde_json::to_value(&reports[0])?);
-        } else {
-            let start = reports.iter().map(|r| r.starting_cash).sum::<f64>();
-            let end = reports.iter().map(|r| r.ending_equity).sum::<f64>();
-            let mut peak = start;
-            let mut drawdown = 0f64;
-            for (x, y) in reports[0].curve.iter().zip(&reports[1].curve) {
-                peak = peak.max(x + y);
-                drawdown = drawdown.max(1. - (x + y) / peak);
-            }
-            results.push(serde_json::json!({"strategy":variant,"starting_cash":start,"ending_equity":end,
-                "return_percent":(end/start-1.)*100.,"max_drawdown_percent":drawdown*100.,
-                "buy_hold_percent":(reports[0].buy_hold_percent+reports[1].buy_hold_percent)/2.,"markets":reports}));
-        }
+        results.push(summarize(&reports)?);
     }
     let output = if compare {
         serde_json::json!(results)
@@ -97,6 +83,27 @@ pub async fn command(mut markets: Vec<Config>, compare: bool) -> Result<()> {
     };
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
+}
+
+pub(crate) fn summarize(reports: &[BacktestReport]) -> Result<serde_json::Value> {
+    let variant = reports[0].strategy;
+    if reports.len() == 1 {
+        Ok(serde_json::to_value(&reports[0])?)
+    } else {
+        let start = reports.iter().map(|r| r.starting_cash).sum::<f64>();
+        let end = reports.iter().map(|r| r.ending_equity).sum::<f64>();
+        let mut peak = start;
+        let mut drawdown = 0f64;
+        for (x, y) in reports[0].curve.iter().zip(&reports[1].curve) {
+            peak = peak.max(x + y);
+            drawdown = drawdown.max(1. - (x + y) / peak);
+        }
+        Ok(
+            serde_json::json!({"strategy":variant,"starting_cash":start,"ending_equity":end,
+                "return_percent":(end/start-1.)*100.,"max_drawdown_percent":drawdown*100.,
+                "buy_hold_percent":(reports[0].buy_hold_percent+reports[1].buy_hold_percent)/2.,"markets":reports}),
+        )
+    }
 }
 
 #[derive(Default)]
@@ -135,6 +142,19 @@ pub fn run_after_warmup(
     config: &Config,
     candles: &[Candle],
     warmup: usize,
+) -> Result<BacktestReport> {
+    simulate(config, candles, warmup, |_, signal, _| signal)
+}
+
+pub(crate) fn simulate(
+    config: &Config,
+    candles: &[Candle],
+    warmup: usize,
+    mut entry_rule: impl FnMut(
+        usize,
+        Option<crate::strategy::Signal>,
+        crate::strategy::EntryChecks,
+    ) -> Option<crate::strategy::Signal>,
 ) -> Result<BacktestReport> {
     anyhow::ensure!(
         candles.len() > warmup + 1,
@@ -220,10 +240,14 @@ pub fn run_after_warmup(
                 }
             }
         }
-        pending = strategy.on_candle(candle);
-        if index < warmup {
-            pending = None;
-        }
+        let signal = strategy.on_candle(candle);
+        pending = if index >= warmup {
+            strategy
+                .checks
+                .and_then(|checks| entry_rule(index, signal, checks))
+        } else {
+            None
+        };
         pending_atr = strategy.atr().map(|atr| atr / candle.close);
         let equity = trader.equity(candle.close);
         if index > warmup {

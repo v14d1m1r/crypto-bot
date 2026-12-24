@@ -15,6 +15,7 @@ use crate::{
 
 #[derive(Clone)]
 pub struct Database {
+    pub diagnostics: tokio::sync::watch::Sender<Option<crate::diagnostics::Snapshot>>,
     pub stream_connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) pool: SqlitePool,
 }
@@ -194,6 +195,7 @@ impl Database {
         let database = Self {
             pool,
             stream_connected: Default::default(),
+            diagnostics: tokio::sync::watch::channel(None).0,
         };
         let mut tx = database.pool.begin_with("BEGIN IMMEDIATE").await?;
         let has_marker: bool = sqlx::query_scalar(
